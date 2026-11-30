@@ -128,11 +128,12 @@ format:
     code-fold: true
     html-math-method: katex
     embed-resources: true
-    format-links:
-      - format: preprint-typst
-        text: PDF
-      - format: docx
-        text: DOCX
+    appendix-style: none   # keep the appendices in place and in the table of contents
+    format-links:          # one plain format name keeps Quarto from adding its default links
+      - text: PDF
+        href: manuscript.pdf
+        icon: file-pdf
+      - docx
 ---
 
 # Introduction

@@ -1,5 +1,6 @@
 # Quarto build artefacts and knitr caches
 /.quarto/
+**/*.quarto_ipynb
 *_cache/
 /*_files/
 /*.html
