@@ -38,6 +38,7 @@ preprocess: data
 # The fitted models (about 2 GB) from their Zenodo record, so that the manuscript
 # and the supplement render in minutes instead of refitting for about 17 hours.
 # The checksums in data/reference/models_md5.txt are verified after the download.
+# The LOO files must be newer than the models, or the manuscript recomputes them.
 MODELS_RECORD ?=
 models:
 	@test -n "$(MODELS_RECORD)" || { echo "Set MODELS_RECORD to the Zenodo record id of the fitted models (see README)"; exit 1; }
@@ -47,6 +48,7 @@ models:
 	  curl -sfL -o "$$path" "https://zenodo.org/records/$(MODELS_RECORD)/files/$$(basename $$path)?download=1" || exit 1; \
 	done < data/reference/models_md5.txt
 	@Rscript -e 'm <- read.table("data/reference/models_md5.txt", col.names = c("md5", "path")); ok <- unname(tools::md5sum(m$$path)) == m$$md5; if (!all(ok)) stop("checksum mismatch: ", paste(m$$path[!ok], collapse = ", ")); cat("all", nrow(m), "model files verified\n")'
+	@touch models/loo_*.rds
 
 # The manuscript with all analyses. A first render fits every model that is not
 # yet saved under models/ (about 17 hours; or run `make models` first).
