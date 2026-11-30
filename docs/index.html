@@ -2637,117 +2637,15 @@ Figure 2: <em>Genre Co-Occurrence Weighted by Total Playtime.</em> Top panel: t
 <div class="cell">
 <details class="code-fold">
 <summary>Code</summary>
-<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="co"># M3 (Appendix C). The within-person and between-person genre coefficients are drawn from</span></span>
-<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a><span class="co"># Normal(gamma_W, tau_within) and Normal(gamma_B, tau_between), with centres and spreads</span></span>
-<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a><span class="co"># estimated. As in M2 there is no total-playtime term. With non-exclusive genre exposures,</span></span>
-<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a><span class="co"># partialling out total playtime would leave only artefacts of multi-genre counting.</span></span>
-<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a><span class="co">#</span></span>
-<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a><span class="co"># Non-centred form. beta_g = gamma + r_g with r_g ~ Normal(0, tau) gives</span></span>
-<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a><span class="co"># sum_g x_g beta_g = gamma * sum_g x_g + sum_g x_g r_g, a fixed slope on the summed</span></span>
-<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a><span class="co"># exposure plus a multi-membership intercept over the 14 genres weighted by the exposures.</span></span>
-<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a><span class="co"># brms samples r = tau * z, which avoids the funnel between tau and the genre coefficients</span></span>
-<span id="cb3-10"><a href="#cb3-10" aria-hidden="true" tabindex="-1"></a><span class="co"># that causes divergent transitions in the centred form. All priors are brms defaults.</span></span>
-<span id="cb3-11"><a href="#cb3-11" aria-hidden="true" tabindex="-1"></a><span class="co"># gamma_W and gamma_B are b_sum_within and b_sum_between, tau_within and tau_between the</span></span>
-<span id="cb3-12"><a href="#cb3-12" aria-hidden="true" tabindex="-1"></a><span class="co"># SDs of the two mm intercepts.</span></span>
-<span id="cb3-13"><a href="#cb3-13" aria-hidden="true" tabindex="-1"></a><span class="co"># scale = FALSE is essential. The weights are exposures in hours/day (signed within</span></span>
-<span id="cb3-14"><a href="#cb3-14" aria-hidden="true" tabindex="-1"></a><span class="co"># persons), not shares, and must enter unrescaled.</span></span>
-<span id="cb3-15"><a href="#cb3-15" aria-hidden="true" tabindex="-1"></a><span class="co"># Per-genre coefficients beta_g = gamma + r_g are computed draw-wise (h2_hier_nc below).</span></span>
-<span id="cb3-16"><a href="#cb3-16" aria-hidden="true" tabindex="-1"></a>h2_hier_data <span class="ot">&lt;-</span> analysis_data <span class="sc">|&gt;</span> <span class="fu">filter</span>(<span class="sc">!</span><span class="fu">is.na</span>(wemwbs))</span>
-<span id="cb3-17"><a href="#cb3-17" aria-hidden="true" tabindex="-1"></a>hier_genres  <span class="ot">&lt;-</span> <span class="fu">sub</span>(<span class="st">&quot;^gh_&quot;</span>, <span class="st">&quot;&quot;</span>, gh_vars)  <span class="co"># 14 genre slugs, alphabetical</span></span>
-<span id="cb3-18"><a href="#cb3-18" aria-hidden="true" tabindex="-1"></a><span class="fu">stopifnot</span>(<span class="fu">length</span>(hier_genres) <span class="sc">==</span> <span class="dv">14</span>, <span class="sc">!</span><span class="fu">anyDuplicated</span>(hier_genres),</span>
-<span id="cb3-19"><a href="#cb3-19" aria-hidden="true" tabindex="-1"></a>          <span class="fu">identical</span>(gh_within,  <span class="fu">paste0</span>(gh_vars, <span class="st">&quot;_within&quot;</span>)),</span>
-<span id="cb3-20"><a href="#cb3-20" aria-hidden="true" tabindex="-1"></a>          <span class="fu">identical</span>(gh_between, <span class="fu">paste0</span>(gh_vars, <span class="st">&quot;_between&quot;</span>)))</span>
-<span id="cb3-21"><a href="#cb3-21" aria-hidden="true" tabindex="-1"></a><span class="co"># 2 x 14 constant genre-label columns, one per membership slot. Column k holds genre k</span></span>
-<span id="cb3-22"><a href="#cb3-22" aria-hidden="true" tabindex="-1"></a><span class="co"># with all 14 genres as levels, so each mm term has exactly 14 levels.</span></span>
-<span id="cb3-23"><a href="#cb3-23" aria-hidden="true" tabindex="-1"></a>hier_gw_cols <span class="ot">&lt;-</span> <span class="fu">paste0</span>(<span class="st">&quot;gW_&quot;</span>, <span class="fu">seq_along</span>(hier_genres))</span>
-<span id="cb3-24"><a href="#cb3-24" aria-hidden="true" tabindex="-1"></a>hier_gb_cols <span class="ot">&lt;-</span> <span class="fu">paste0</span>(<span class="st">&quot;gB_&quot;</span>, <span class="fu">seq_along</span>(hier_genres))</span>
-<span id="cb3-25"><a href="#cb3-25" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> (k <span class="cf">in</span> <span class="fu">seq_along</span>(hier_genres)) {</span>
-<span id="cb3-26"><a href="#cb3-26" aria-hidden="true" tabindex="-1"></a>  h2_hier_data[[hier_gw_cols[k]]] <span class="ot">&lt;-</span> <span class="fu">factor</span>(hier_genres[k], <span class="at">levels =</span> hier_genres)</span>
-<span id="cb3-27"><a href="#cb3-27" aria-hidden="true" tabindex="-1"></a>  h2_hier_data[[hier_gb_cols[k]]] <span class="ot">&lt;-</span> <span class="fu">factor</span>(hier_genres[k], <span class="at">levels =</span> hier_genres)</span>
-<span id="cb3-28"><a href="#cb3-28" aria-hidden="true" tabindex="-1"></a>}</span>
-<span id="cb3-29"><a href="#cb3-29" aria-hidden="true" tabindex="-1"></a>h2_hier_data<span class="sc">$</span>sum_within  <span class="ot">&lt;-</span> <span class="fu">rowSums</span>(h2_hier_data[gh_within])</span>
-<span id="cb3-30"><a href="#cb3-30" aria-hidden="true" tabindex="-1"></a>h2_hier_data<span class="sc">$</span>sum_between <span class="ot">&lt;-</span> <span class="fu">rowSums</span>(h2_hier_data[gh_between])</span>
-<span id="cb3-31"><a href="#cb3-31" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-32"><a href="#cb3-32" aria-hidden="true" tabindex="-1"></a>hier_mm_term <span class="ot">&lt;-</span> <span class="cf">function</span>(g_cols, x_cols) {</span>
-<span id="cb3-33"><a href="#cb3-33" aria-hidden="true" tabindex="-1"></a>  <span class="fu">sprintf</span>(<span class="st">&quot;(1 | mm(%s, weights = cbind(%s), scale = FALSE))&quot;</span>,</span>
-<span id="cb3-34"><a href="#cb3-34" aria-hidden="true" tabindex="-1"></a>          <span class="fu">paste</span>(g_cols, <span class="at">collapse =</span> <span class="st">&quot;, &quot;</span>), <span class="fu">paste</span>(x_cols, <span class="at">collapse =</span> <span class="st">&quot;, &quot;</span>))</span>
-<span id="cb3-35"><a href="#cb3-35" aria-hidden="true" tabindex="-1"></a>}</span>
-<span id="cb3-36"><a href="#cb3-36" aria-hidden="true" tabindex="-1"></a>h2_hier_formula <span class="ot">&lt;-</span> <span class="fu">bf</span>(<span class="fu">paste</span>(</span>
-<span id="cb3-37"><a href="#cb3-37" aria-hidden="true" tabindex="-1"></a>  <span class="st">&quot;wemwbs ~ sum_within + sum_between + (1 | pid) +&quot;</span>,</span>
-<span id="cb3-38"><a href="#cb3-38" aria-hidden="true" tabindex="-1"></a>  <span class="fu">hier_mm_term</span>(hier_gw_cols, gh_within), <span class="st">&quot;+&quot;</span>,</span>
-<span id="cb3-39"><a href="#cb3-39" aria-hidden="true" tabindex="-1"></a>  <span class="fu">hier_mm_term</span>(hier_gb_cols, gh_between)</span>
-<span id="cb3-40"><a href="#cb3-40" aria-hidden="true" tabindex="-1"></a>))</span>
-<span id="cb3-41"><a href="#cb3-41" aria-hidden="true" tabindex="-1"></a><span class="co"># brms names an mm group &quot;mm&quot; followed by its member variables.</span></span>
-<span id="cb3-42"><a href="#cb3-42" aria-hidden="true" tabindex="-1"></a>h2_hier_group_w <span class="ot">&lt;-</span> <span class="fu">paste0</span>(<span class="st">&quot;mm&quot;</span>, <span class="fu">paste</span>(hier_gw_cols, <span class="at">collapse =</span> <span class="st">&quot;&quot;</span>))</span>
-<span id="cb3-43"><a href="#cb3-43" aria-hidden="true" tabindex="-1"></a>h2_hier_group_b <span class="ot">&lt;-</span> <span class="fu">paste0</span>(<span class="st">&quot;mm&quot;</span>, <span class="fu">paste</span>(hier_gb_cols, <span class="at">collapse =</span> <span class="st">&quot;&quot;</span>))</span>
-<span id="cb3-44"><a href="#cb3-44" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-45"><a href="#cb3-45" aria-hidden="true" tabindex="-1"></a><span class="co"># Guard: the default priors brms assigns are the ones stated in Appendix C.</span></span>
-<span id="cb3-46"><a href="#cb3-46" aria-hidden="true" tabindex="-1"></a>h2_hier_default_prior <span class="ot">&lt;-</span> brms<span class="sc">::</span><span class="fu">default_prior</span>(h2_hier_formula, <span class="at">data =</span> h2_hier_data,</span>
-<span id="cb3-47"><a href="#cb3-47" aria-hidden="true" tabindex="-1"></a>                                             <span class="at">family =</span> <span class="fu">gaussian</span>())</span>
-<span id="cb3-48"><a href="#cb3-48" aria-hidden="true" tabindex="-1"></a><span class="fu">stopifnot</span>(<span class="fu">setequal</span>(<span class="fu">unique</span>(h2_hier_default_prior<span class="sc">$</span>group[<span class="fu">grepl</span>(<span class="st">&quot;^mm&quot;</span>, h2_hier_default_prior<span class="sc">$</span>group)]),</span>
-<span id="cb3-49"><a href="#cb3-49" aria-hidden="true" tabindex="-1"></a>                   <span class="fu">c</span>(h2_hier_group_w, h2_hier_group_b)))</span>
-<span id="cb3-50"><a href="#cb3-50" aria-hidden="true" tabindex="-1"></a>sd_default_string <span class="ot">&lt;-</span> <span class="fu">with</span>(h2_hier_default_prior,</span>
-<span id="cb3-51"><a href="#cb3-51" aria-hidden="true" tabindex="-1"></a>                          prior[class <span class="sc">==</span> <span class="st">&quot;sd&quot;</span> <span class="sc">&amp;</span> group <span class="sc">==</span> <span class="st">&quot;&quot;</span> <span class="sc">&amp;</span> coef <span class="sc">==</span> <span class="st">&quot;&quot;</span>])</span>
-<span id="cb3-52"><a href="#cb3-52" aria-hidden="true" tabindex="-1"></a><span class="fu">stopifnot</span>(<span class="fu">length</span>(sd_default_string) <span class="sc">==</span> <span class="dv">1</span>,</span>
-<span id="cb3-53"><a href="#cb3-53" aria-hidden="true" tabindex="-1"></a>          <span class="fu">grepl</span>(<span class="st">&quot;^student_t</span><span class="sc">\\</span><span class="st">(3, 0, [0-9.]+</span><span class="sc">\\</span><span class="st">)$&quot;</span>, sd_default_string))</span>
-<span id="cb3-54"><a href="#cb3-54" aria-hidden="true" tabindex="-1"></a>tau_prior_scale <span class="ot">&lt;-</span> <span class="fu">as.numeric</span>(<span class="fu">sub</span>(<span class="st">&quot;^student_t</span><span class="sc">\\</span><span class="st">(3, 0, ([0-9.]+)</span><span class="sc">\\</span><span class="st">)$&quot;</span>, <span class="st">&quot;</span><span class="sc">\\</span><span class="st">1&quot;</span>,</span>
-<span id="cb3-55"><a href="#cb3-55" aria-hidden="true" tabindex="-1"></a>                                  sd_default_string))</span>
-<span id="cb3-56"><a href="#cb3-56" aria-hidden="true" tabindex="-1"></a>intercept_default_string <span class="ot">&lt;-</span> <span class="fu">with</span>(h2_hier_default_prior, prior[class <span class="sc">==</span> <span class="st">&quot;Intercept&quot;</span>])</span>
-<span id="cb3-57"><a href="#cb3-57" aria-hidden="true" tabindex="-1"></a><span class="fu">stopifnot</span>(tau_prior_scale <span class="sc">==</span> <span class="fl">2.5</span>,</span>
-<span id="cb3-58"><a href="#cb3-58" aria-hidden="true" tabindex="-1"></a>          txt_wemwbs_median <span class="sc">==</span> <span class="fu">round</span>(<span class="fu">median</span>(h2_hier_data<span class="sc">$</span>wemwbs), <span class="dv">1</span>),</span>
-<span id="cb3-59"><a href="#cb3-59" aria-hidden="true" tabindex="-1"></a>          intercept_default_string <span class="sc">==</span></span>
-<span id="cb3-60"><a href="#cb3-60" aria-hidden="true" tabindex="-1"></a>            <span class="fu">sprintf</span>(<span class="st">&quot;student_t(3, %s, %s)&quot;</span>, <span class="fu">round</span>(<span class="fu">median</span>(h2_hier_data<span class="sc">$</span>wemwbs), <span class="dv">1</span>),</span>
-<span id="cb3-61"><a href="#cb3-61" aria-hidden="true" tabindex="-1"></a>                    tau_prior_scale))</span>
-<span id="cb3-62"><a href="#cb3-62" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-63"><a href="#cb3-63" aria-hidden="true" tabindex="-1"></a>h2_hier_model <span class="ot">&lt;-</span> <span class="fu">brm</span>(</span>
-<span id="cb3-64"><a href="#cb3-64" aria-hidden="true" tabindex="-1"></a>  <span class="at">formula  =</span> h2_hier_formula,</span>
-<span id="cb3-65"><a href="#cb3-65" aria-hidden="true" tabindex="-1"></a>  <span class="at">data     =</span> h2_hier_data,</span>
-<span id="cb3-66"><a href="#cb3-66" aria-hidden="true" tabindex="-1"></a>  <span class="co"># brms default priors (see above).</span></span>
-<span id="cb3-67"><a href="#cb3-67" aria-hidden="true" tabindex="-1"></a>  <span class="at">family   =</span> <span class="fu">gaussian</span>(),</span>
-<span id="cb3-68"><a href="#cb3-68" aria-hidden="true" tabindex="-1"></a>  <span class="at">chains   =</span> <span class="dv">4</span>, <span class="at">iter =</span> <span class="dv">8000</span>, <span class="at">warmup =</span> <span class="dv">4000</span>, <span class="at">seed =</span> <span class="dv">2025</span>,</span>
-<span id="cb3-69"><a href="#cb3-69" aria-hidden="true" tabindex="-1"></a>  <span class="at">control  =</span> <span class="fu">list</span>(<span class="at">adapt_delta =</span> <span class="fl">0.999</span>, <span class="at">max_treedepth =</span> <span class="dv">15</span>),</span>
-<span id="cb3-70"><a href="#cb3-70" aria-hidden="true" tabindex="-1"></a>  <span class="at">file     =</span> <span class="fu">here</span>(<span class="st">&quot;models/h2_hier_model&quot;</span>)</span>
-<span id="cb3-71"><a href="#cb3-71" aria-hidden="true" tabindex="-1"></a>)</span>
-<span id="cb3-72"><a href="#cb3-72" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb3-73"><a href="#cb3-73" aria-hidden="true" tabindex="-1"></a><span class="co"># Draw-wise M3 quantities from a non-centred fit, also used for M3-D (chunk daily-fits).</span></span>
-<span id="cb3-74"><a href="#cb3-74" aria-hidden="true" tabindex="-1"></a><span class="co"># gamma is b_sum_*, tau is sd_&lt;mm group&gt;__Intercept, and the per-genre coefficients are</span></span>
-<span id="cb3-75"><a href="#cb3-75" aria-hidden="true" tabindex="-1"></a><span class="co"># beta_g = gamma + r_&lt;mm group&gt;[g,Intercept], in the order of `genres`.</span></span>
-<span id="cb3-76"><a href="#cb3-76" aria-hidden="true" tabindex="-1"></a>hier_nc_draws <span class="ot">&lt;-</span> <span class="cf">function</span>(fit, genres, <span class="at">group_w =</span> <span class="cn">NULL</span>, <span class="at">group_b =</span> <span class="cn">NULL</span>) {</span>
-<span id="cb3-77"><a href="#cb3-77" aria-hidden="true" tabindex="-1"></a>  vars <span class="ot">&lt;-</span> brms<span class="sc">::</span><span class="fu">variables</span>(fit)</span>
-<span id="cb3-78"><a href="#cb3-78" aria-hidden="true" tabindex="-1"></a>  find_group <span class="ot">&lt;-</span> <span class="cf">function</span>(prefix) {</span>
-<span id="cb3-79"><a href="#cb3-79" aria-hidden="true" tabindex="-1"></a>    hit <span class="ot">&lt;-</span> vars[<span class="fu">grepl</span>(<span class="fu">sprintf</span>(<span class="st">&quot;^sd_mm%s1%s2.*__Intercept$&quot;</span>, prefix, prefix), vars)]</span>
-<span id="cb3-80"><a href="#cb3-80" aria-hidden="true" tabindex="-1"></a>    <span class="fu">stopifnot</span>(<span class="fu">length</span>(hit) <span class="sc">==</span> <span class="dv">1</span>)</span>
-<span id="cb3-81"><a href="#cb3-81" aria-hidden="true" tabindex="-1"></a>    <span class="fu">sub</span>(<span class="st">&quot;__Intercept$&quot;</span>, <span class="st">&quot;&quot;</span>, <span class="fu">sub</span>(<span class="st">&quot;^sd_&quot;</span>, <span class="st">&quot;&quot;</span>, hit))</span>
-<span id="cb3-82"><a href="#cb3-82" aria-hidden="true" tabindex="-1"></a>  }</span>
-<span id="cb3-83"><a href="#cb3-83" aria-hidden="true" tabindex="-1"></a>  gw <span class="ot">&lt;-</span> <span class="fu">find_group</span>(<span class="st">&quot;gW_&quot;</span>)</span>
-<span id="cb3-84"><a href="#cb3-84" aria-hidden="true" tabindex="-1"></a>  gb <span class="ot">&lt;-</span> <span class="fu">find_group</span>(<span class="st">&quot;gB_&quot;</span>)</span>
-<span id="cb3-85"><a href="#cb3-85" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> (<span class="sc">!</span><span class="fu">is.null</span>(group_w)) <span class="fu">stopifnot</span>(<span class="fu">identical</span>(gw, group_w))</span>
-<span id="cb3-86"><a href="#cb3-86" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> (<span class="sc">!</span><span class="fu">is.null</span>(group_b)) <span class="fu">stopifnot</span>(<span class="fu">identical</span>(gb, group_b))</span>
-<span id="cb3-87"><a href="#cb3-87" aria-hidden="true" tabindex="-1"></a>  r_cols <span class="ot">&lt;-</span> <span class="cf">function</span>(g) {</span>
-<span id="cb3-88"><a href="#cb3-88" aria-hidden="true" tabindex="-1"></a>    cols <span class="ot">&lt;-</span> vars[<span class="fu">startsWith</span>(vars, <span class="fu">paste0</span>(<span class="st">&quot;r_&quot;</span>, g, <span class="st">&quot;[&quot;</span>))]</span>
-<span id="cb3-89"><a href="#cb3-89" aria-hidden="true" tabindex="-1"></a>    lev  <span class="ot">&lt;-</span> <span class="fu">sub</span>(<span class="st">&quot;,Intercept</span><span class="sc">\\</span><span class="st">]$&quot;</span>, <span class="st">&quot;&quot;</span>, <span class="fu">sub</span>(<span class="fu">paste0</span>(<span class="st">&quot;r_&quot;</span>, g, <span class="st">&quot;[&quot;</span>), <span class="st">&quot;&quot;</span>, cols, <span class="at">fixed =</span> <span class="cn">TRUE</span>))</span>
-<span id="cb3-90"><a href="#cb3-90" aria-hidden="true" tabindex="-1"></a>    <span class="fu">stopifnot</span>(<span class="fu">length</span>(cols) <span class="sc">==</span> <span class="dv">14</span>, <span class="fu">identical</span>(lev, genres),</span>
-<span id="cb3-91"><a href="#cb3-91" aria-hidden="true" tabindex="-1"></a>              <span class="fu">all</span>(<span class="fu">endsWith</span>(cols, <span class="st">&quot;,Intercept]&quot;</span>)))</span>
-<span id="cb3-92"><a href="#cb3-92" aria-hidden="true" tabindex="-1"></a>    cols</span>
-<span id="cb3-93"><a href="#cb3-93" aria-hidden="true" tabindex="-1"></a>  }</span>
-<span id="cb3-94"><a href="#cb3-94" aria-hidden="true" tabindex="-1"></a>  rw <span class="ot">&lt;-</span> <span class="fu">r_cols</span>(gw)</span>
-<span id="cb3-95"><a href="#cb3-95" aria-hidden="true" tabindex="-1"></a>  rb <span class="ot">&lt;-</span> <span class="fu">r_cols</span>(gb)</span>
-<span id="cb3-96"><a href="#cb3-96" aria-hidden="true" tabindex="-1"></a>  need <span class="ot">&lt;-</span> <span class="fu">c</span>(<span class="st">&quot;b_sum_within&quot;</span>, <span class="st">&quot;b_sum_between&quot;</span>,</span>
-<span id="cb3-97"><a href="#cb3-97" aria-hidden="true" tabindex="-1"></a>            <span class="fu">paste0</span>(<span class="st">&quot;sd_&quot;</span>, gw, <span class="st">&quot;__Intercept&quot;</span>), <span class="fu">paste0</span>(<span class="st">&quot;sd_&quot;</span>, gb, <span class="st">&quot;__Intercept&quot;</span>), rw, rb)</span>
-<span id="cb3-98"><a href="#cb3-98" aria-hidden="true" tabindex="-1"></a>  <span class="fu">stopifnot</span>(<span class="fu">all</span>(need <span class="sc">%in%</span> vars))</span>
-<span id="cb3-99"><a href="#cb3-99" aria-hidden="true" tabindex="-1"></a>  dr <span class="ot">&lt;-</span> posterior<span class="sc">::</span><span class="fu">as_draws_df</span>(fit, <span class="at">variable =</span> need)</span>
-<span id="cb3-100"><a href="#cb3-100" aria-hidden="true" tabindex="-1"></a>  gamma_w <span class="ot">&lt;-</span> dr<span class="sc">$</span>b_sum_within</span>
-<span id="cb3-101"><a href="#cb3-101" aria-hidden="true" tabindex="-1"></a>  gamma_b <span class="ot">&lt;-</span> dr<span class="sc">$</span>b_sum_between</span>
-<span id="cb3-102"><a href="#cb3-102" aria-hidden="true" tabindex="-1"></a>  beta_w  <span class="ot">&lt;-</span> gamma_w <span class="sc">+</span> <span class="fu">sapply</span>(rw, <span class="cf">function</span>(v) dr[[v]])  <span class="co"># draws x 14</span></span>
-<span id="cb3-103"><a href="#cb3-103" aria-hidden="true" tabindex="-1"></a>  beta_b  <span class="ot">&lt;-</span> gamma_b <span class="sc">+</span> <span class="fu">sapply</span>(rb, <span class="cf">function</span>(v) dr[[v]])</span>
-<span id="cb3-104"><a href="#cb3-104" aria-hidden="true" tabindex="-1"></a>  <span class="fu">colnames</span>(beta_w) <span class="ot">&lt;-</span> <span class="fu">colnames</span>(beta_b) <span class="ot">&lt;-</span> genres</span>
-<span id="cb3-105"><a href="#cb3-105" aria-hidden="true" tabindex="-1"></a>  <span class="fu">list</span>(<span class="at">gamma_w =</span> gamma_w, <span class="at">gamma_b =</span> gamma_b,</span>
-<span id="cb3-106"><a href="#cb3-106" aria-hidden="true" tabindex="-1"></a>       <span class="at">tau_w =</span> dr[[<span class="fu">paste0</span>(<span class="st">&quot;sd_&quot;</span>, gw, <span class="st">&quot;__Intercept&quot;</span>)]],</span>
-<span id="cb3-107"><a href="#cb3-107" aria-hidden="true" tabindex="-1"></a>       <span class="at">tau_b =</span> dr[[<span class="fu">paste0</span>(<span class="st">&quot;sd_&quot;</span>, gb, <span class="st">&quot;__Intercept&quot;</span>)]],</span>
-<span id="cb3-108"><a href="#cb3-108" aria-hidden="true" tabindex="-1"></a>       <span class="at">beta_w =</span> beta_w, <span class="at">beta_b =</span> beta_b, <span class="at">group_w =</span> gw, <span class="at">group_b =</span> gb)</span>
-<span id="cb3-109"><a href="#cb3-109" aria-hidden="true" tabindex="-1"></a>}</span>
-<span id="cb3-110"><a href="#cb3-110" aria-hidden="true" tabindex="-1"></a>h2_hier_nc <span class="ot">&lt;-</span> <span class="fu">hier_nc_draws</span>(h2_hier_model, hier_genres,</span>
-<span id="cb3-111"><a href="#cb3-111" aria-hidden="true" tabindex="-1"></a>                            <span class="at">group_w =</span> h2_hier_group_w, <span class="at">group_b =</span> h2_hier_group_b)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode cell-code" id="cb3"><pre class="sourceCode r code-with-copy"><code class="sourceCode r"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a>h2_hier_model <span class="ot">&lt;-</span> <span class="fu">brm</span>(</span>
+<span id="cb3-2"><a href="#cb3-2" aria-hidden="true" tabindex="-1"></a>  <span class="at">formula  =</span> h2_hier_formula,</span>
+<span id="cb3-3"><a href="#cb3-3" aria-hidden="true" tabindex="-1"></a>  <span class="at">data     =</span> h2_hier_data,</span>
+<span id="cb3-4"><a href="#cb3-4" aria-hidden="true" tabindex="-1"></a>  <span class="co"># brms default priors</span></span>
+<span id="cb3-5"><a href="#cb3-5" aria-hidden="true" tabindex="-1"></a>  <span class="at">family   =</span> <span class="fu">gaussian</span>(),</span>
+<span id="cb3-6"><a href="#cb3-6" aria-hidden="true" tabindex="-1"></a>  <span class="at">chains   =</span> <span class="dv">4</span>, <span class="at">iter =</span> <span class="dv">8000</span>, <span class="at">warmup =</span> <span class="dv">4000</span>, <span class="at">seed =</span> <span class="dv">2025</span>,</span>
+<span id="cb3-7"><a href="#cb3-7" aria-hidden="true" tabindex="-1"></a>  <span class="at">control  =</span> <span class="fu">list</span>(<span class="at">adapt_delta =</span> <span class="fl">0.999</span>, <span class="at">max_treedepth =</span> <span class="dv">15</span>),</span>
+<span id="cb3-8"><a href="#cb3-8" aria-hidden="true" tabindex="-1"></a>  <span class="at">file     =</span> <span class="fu">here</span>(<span class="st">&quot;models/h2_hier_model&quot;</span>)</span>
+<span id="cb3-9"><a href="#cb3-9" aria-hidden="true" tabindex="-1"></a>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 </details>
 </div>
 <div class="cell">

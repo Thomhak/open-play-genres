@@ -1858,9 +1858,9 @@ stopifnot(h2_rhat < 1.05)
 ```
 
 ```{r}
-#| label: h2-hier-fit
-#| cache: false   # loads brms fits from models/*.rds; caching would serialise GBs
-#| eval: true
+#| label: h2-hier-setup
+#| include: false
+#| cache: false
 
 # M3 (Appendix C). The within-person and between-person genre coefficients are drawn from
 # Normal(gamma_W, tau_within) and Normal(gamma_B, tau_between), with centres and spreads
@@ -1876,7 +1876,7 @@ stopifnot(h2_rhat < 1.05)
 # SDs of the two mm intercepts.
 # scale = FALSE is essential. The weights are exposures in hours/day (signed within
 # persons), not shares, and must enter unrescaled.
-# Per-genre coefficients beta_g = gamma + r_g are computed draw-wise (h2_hier_nc below).
+# Per-genre coefficients beta_g = gamma + r_g are computed draw-wise (chunk h2-hier-draws).
 h2_hier_data <- analysis_data |> filter(!is.na(wemwbs))
 hier_genres  <- sub("^gh_", "", gh_vars)  # 14 genre slugs, alphabetical
 stopifnot(length(hier_genres) == 14, !anyDuplicated(hier_genres),
@@ -1923,16 +1923,28 @@ stopifnot(tau_prior_scale == 2.5,
           intercept_default_string ==
             sprintf("student_t(3, %s, %s)", round(median(h2_hier_data$wemwbs), 1),
                     tau_prior_scale))
+```
+
+```{r}
+#| label: h2-hier-fit
+#| cache: false   # loads brms fits from models/*.rds; caching would serialise GBs
+#| eval: true
 
 h2_hier_model <- brm(
   formula  = h2_hier_formula,
   data     = h2_hier_data,
-  # brms default priors (see above).
+  # brms default priors
   family   = gaussian(),
   chains   = 4, iter = 8000, warmup = 4000, seed = 2025,
   control  = list(adapt_delta = 0.999, max_treedepth = 15),
   file     = here("models/h2_hier_model")
 )
+```
+
+```{r}
+#| label: h2-hier-draws
+#| include: false
+#| cache: false
 
 # Draw-wise M3 quantities from a non-centred fit, also used for M3-D (chunk daily-fits).
 # gamma is b_sum_*, tau is sd_<mm group>__Intercept, and the per-genre coefficients are
@@ -2736,7 +2748,7 @@ m4_mm_between <- m4_genre_slopes("between")
 
 # --- M3 (hierarchical prior): extract within and between ---
 # Per-genre coefficients beta_g = gamma + r_g from the non-centred fit, as draws x 14
-# matrices in h2_hier_nc (chunk h2-hier-fit), genres in the order of gh_within.
+# matrices in h2_hier_nc (chunk h2-hier-draws), genres in the order of gh_within.
 m3_genre_summary <- function(beta, dim) {
   stopifnot(ncol(beta) == 14, identical(colnames(beta), hier_genres))
   tibble(
@@ -3445,7 +3457,7 @@ d_extract_m1 <- function(fit, sesoi) {
   )
 }
 d_extract_m3 <- function(fit, sesoi) {
-  # tau and gamma as for M3 (hier_nc_draws(), chunk h2-hier-fit), which also checks the
+  # tau and gamma as for M3 (hier_nc_draws(), chunk h2-hier-draws), which also checks the
   # 14 genres and their order. M3-D's per-genre coefficients are not reported.
   nc <- hier_nc_draws(fit, hier_genres)
   tw <- nc$tau_w
