@@ -3898,8 +3898,8 @@ Across thousands of games on three platforms, how much adults played was not mea
 
 ## Data and Code Availability
 
-The Open Play dataset (v1.3.1) is openly available on Zenodo at <https://zenodo.org/records/24477397>, released under a CC0 licence with a supplemental no-reidentification clause [@ballouOpenPlayDataset2026]. All analysis code is available at <https://github.com/Thomhak/open-play-genres>. The supplementary materials, with the full output of every model, the M4 parameter-recovery simulation and further checks, are available at <https://thomhak.github.io/open-play-genres/supplement.html>. Preregistration materials for the Stage 1 programmatic Registered Report are available at <https://osf.io/mvngt/>.
-<!-- TODO: replace the GitHub link with the DOI of the Zenodo code release, and add the DOI of the Zenodo record of the fitted models, once both exist. -->
+The Open Play dataset (v1.3.1) is openly available on Zenodo at <https://zenodo.org/records/24477397>, released under a CC0 licence with a supplemental no-reidentification clause [@ballouOpenPlayDataset2026]. All analysis code is available at <https://github.com/Thomhak/open-play-genres>, and the fitted models are archived on Zenodo at <https://doi.org/10.5281/zenodo.24688113>. The supplementary materials, with the full output of every model, the M4 parameter-recovery simulation and further checks, are available at <https://thomhak.github.io/open-play-genres/supplement.html>. Preregistration materials for the Stage 1 programmatic Registered Report are available at <https://osf.io/mvngt/>.
+<!-- TODO: replace the GitHub link with the DOI of the Zenodo code release once it exists. -->
 
 ## Funding
 

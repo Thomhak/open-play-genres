@@ -14,6 +14,7 @@
   "keywords": ["video games", "wellbeing", "genres", "digital trace data", "Registered Report"],
   "related_identifiers": [
     {"identifier": "10.5281/zenodo.24477397", "relation": "isDerivedFrom", "scheme": "doi", "resource_type": "dataset"},
-    {"identifier": "https://osf.io/mvngt/", "relation": "isSupplementTo", "scheme": "url"}
+    {"identifier": "https://osf.io/mvngt/", "relation": "isSupplementTo", "scheme": "url"},
+    {"identifier": "10.5281/zenodo.24688113", "relation": "isSupplementedBy", "scheme": "doi"}
   ]
 }

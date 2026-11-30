@@ -39,9 +39,8 @@ preprocess: data
 # and the supplement render in minutes instead of refitting for about 17 hours.
 # The checksums in data/reference/models_md5.txt are verified after the download.
 # The LOO files must be newer than the models, or the manuscript recomputes them.
-MODELS_RECORD ?=
+MODELS_RECORD ?= 24688113
 models:
-	@test -n "$(MODELS_RECORD)" || { echo "Set MODELS_RECORD to the Zenodo record id of the fitted models (see README)"; exit 1; }
 	@mkdir -p models/daily
 	@while read -r sum path; do \
 	  echo "  $$path"; \

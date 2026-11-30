@@ -13,7 +13,7 @@ Analysis code and manuscript source for our Stage 2 Registered Report, Study 3 o
 
 > Hakman, T., Vuorre, M., Ballou, N., Földes, T. A., Magnusson, K., & Przybylski, A. K. (2026). *Playtime–wellbeing associations are practically null and vary little across video game genres* [Stage 2 Registered Report].
 
-The preprint, the code archive and the fitted models will each get a DOI on release (see `CITATION.cff`).
+The fitted models are archived on Zenodo ([10.5281/zenodo.24688113](https://doi.org/10.5281/zenodo.24688113)). The preprint and the code archive will each get a DOI on release (see `CITATION.cff`).
 
 ## Data
 
@@ -24,7 +24,7 @@ The data come from the Open Play dataset, release v1.3.1 ([Zenodo](https://doi.o
 1. Run `make data` to download Open Play v1.3.1 into `data/clean/` and `data/raw/`.
 2. Run `Rscript -e "renv::restore()"` and `Rscript -e "cmdstanr::install_cmdstan(version = '2.39.0')"`.
 3. Run `quarto render preprocess.qmd` for every data step, from the release to the analysis data.
-4. Run `make models MODELS_RECORD=<id>` to download the fitted models (about 2 GB, checksums verified). Without them, the first render fits every model itself, which takes about 17 hours on a 12-core laptop.
+4. Run `make models` to download the fitted models from [Zenodo](https://doi.org/10.5281/zenodo.24688113) (about 2 GB, checksums verified). Without them, the first render fits every model itself, which takes about 17 hours on a 12-core laptop.
 5. Run `quarto render manuscript.qmd --to html` (other formats: `preprint-typst`, `docx`), one format at a time. Rendering loads every fitted model and needs about 8 GB of free memory.
 6. Run `make supplement` for the supplementary materials, after the manuscript.
 
