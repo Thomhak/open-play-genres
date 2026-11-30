@@ -1,0 +1,694 @@
+---
+title: "Supplementary Materials"
+subtitle: "Playtime–wellbeing associations are practically null and vary little across video game genres"
+date: last-modified
+execute:
+  warning: false
+  message: false
+  echo: false
+format:
+  html:
+    toc: true
+    theme: cosmo
+    embed-resources: true
+  typst:
+    toc: true
+    papersize: a4
+    margin:
+      x: 2cm
+      y: 2cm
+    fontsize: 9pt
+    include-before-body:
+      - text: |
+          #show figure: set block(breakable: true)
+---
+
+This supplement reports the full posterior summaries for the four biweekly Bayesian
+multilevel models in the main manuscript: M1 (total playtime REWB), M2
+(preregistered independent-coefficient genre model), M3 (hierarchical prior genre
+model), and M4 (multi-membership genre model). All four use the `brms` default priors. M3's hierarchical prior on the genre
+coefficients is estimated in non-centred form, as two multi-membership genre terms
+weighted by the genre exposures, so its spreads τ are `brms` group-level standard
+deviations with the default half-Student-t(3, 0, 2.5) prior (manuscript, Appendix C). The eight daily-timescale
+models follow. Models are loaded from the saved fits in `models/`; to regenerate them, render
+`manuscript.qmd`.
+Three further sections follow the model summaries. The first gives the credible intervals of the
+spread descriptors and the shares of each genre-effect distribution outside the ROPE (manuscript,
+Appendix D, Hypothesis Test Summaries). The second is a distributional check of the multiple
+imputation (manuscript, Appendix D, Multiple Imputation). The third is the parameter-recovery
+simulation for M4 (manuscript, Appendix C).
+
+```{r}
+#| label: setup
+#| include: false
+
+# UTF-8 locale first, as in manuscript.qmd: under a C locale (a render started
+# from a shell without LANG) the Greek letters in captions and tables printed as
+# <U+03B3>. Chunk options of later chunks are read after this line runs.
+if (!l10n_info()$`UTF-8`) invisible(Sys.setlocale("LC_ALL", "en_US.UTF-8"))
+library(here)
+library(dplyr)
+library(tibble)
+library(glue)
+library(brms)
+library(posterior)
+library(tinytable)
+library(ggplot2)
+library(tidyr)
+
+h1_model      <- readRDS(here("models/h1_rewb_model.rds"))
+h2_model      <- readRDS(here("models/h2_genre_model.rds"))
+h2_hier_model <- readRDS(here("models/h2_hier_model.rds"))
+h2_mm_model   <- readRDS(here("models/h2_mm_model_full.rds"))
+
+# Convert summary(brmsfit) into a single tidy table with grouped sections
+# (population-level effects, group-level effects per grouping factor, and
+# family-specific parameters), rendered with tinytable. Derived quantities
+# (M3's per-genre coefficients, computed draw-wise) are absent from summary()
+# and can be appended via extra_draws, a draws_df summarised directly;
+# group_labels renames grouping factors (M3's long mm group names).
+brms_summary_tt <- function(model, extra_draws = NULL, extra_section = NULL,
+                            group_labels = NULL) {
+  s <- summary(model)
+  if (!is.null(group_labels)) {
+    stopifnot(all(names(group_labels) %in% names(s$random)))
+    names(s$random)[match(names(group_labels), names(s$random))] <- group_labels
+  }
+
+  tidy_section <- function(df, section) {
+    df |>
+      tibble::rownames_to_column("Parameter") |>
+      as_tibble() |>
+      mutate(section = section)
+  }
+
+  sections <- list(tidy_section(s$fixed, "Population-level effects"))
+  for (g in names(s$random)) {
+    sections <- c(sections, list(
+      tidy_section(s$random[[g]], glue("Group-level effects: {g}"))
+    ))
+  }
+  sections <- c(sections, list(
+    tidy_section(s$spec_pars, "Family-specific parameters")
+  ))
+  if (!is.null(s$cor_pars) && nrow(s$cor_pars) > 0) {
+    sections <- c(sections, list(tidy_section(s$cor_pars, "Autocorrelation")))
+  }
+
+  if (!is.null(extra_draws)) {
+    extra <- posterior::summarise_draws(
+      extra_draws,
+      Estimate = mean, Est.Error = sd,
+      ~posterior::quantile2(.x, probs = c(0.025, 0.975)),
+      Rhat = posterior::rhat,
+      Bulk_ESS = posterior::ess_bulk, Tail_ESS = posterior::ess_tail
+    ) |>
+      rename(Parameter = variable, `l-95% CI` = q2.5, `u-95% CI` = q97.5) |>
+      mutate(section = extra_section)
+    sections <- c(sections, list(extra))
+  }
+
+  combined <- bind_rows(sections) |>
+    transmute(
+      section,
+      Parameter,
+      Estimate     = sprintf("%.3f", Estimate),
+      `Est. error` = sprintf("%.3f", Est.Error),
+      `95% CI`     = sprintf("[%.3f, %.3f]", `l-95% CI`, `u-95% CI`),
+      `R-hat`      = sprintf("%.3f", Rhat),
+      `Bulk ESS`   = sprintf("%d", round(Bulk_ESS)),
+      `Tail ESS`   = sprintf("%d", round(Tail_ESS))
+    )
+
+  # Row indices where each section starts (for tinytable group headers)
+  group_starts <- combined |>
+    mutate(row = row_number()) |>
+    group_by(section) |>
+    summarise(start = min(row), .groups = "drop") |>
+    arrange(start)
+  group_i <- as.list(group_starts$start)
+  names(group_i) <- group_starts$section
+
+  combined |>
+    select(-section) |>
+    tt() |>
+    group_tt(i = group_i) |>
+    format_tt(escape = TRUE) |>
+    style_tt(i = 0, bold = TRUE)
+}
+```
+
+# M1: Total Playtime (H1)
+
+```{r}
+#| label: tbl-supp-m1
+#| tbl-cap: "Full posterior summary for M1 (total playtime REWB model). Estimates are posterior means with 95% credible intervals; R-hat and effective sample sizes (ESS) are convergence diagnostics."
+
+brms_summary_tt(h1_model)
+```
+
+# M2: Pre-Registered Independent Genre Coefficients (H2)
+
+```{r}
+#| label: tbl-supp-m2
+#| tbl-cap: "Full posterior summary for M2 (preregistered independent-coefficient genre model). Genre parameters are labelled `gh_{genre}_within` and `gh_{genre}_between` for the within- and between-person exposure terms."
+
+brms_summary_tt(h2_model)
+```
+
+# M3: Hierarchical Prior (H2)
+
+```{r}
+#| label: tbl-supp-m3
+#| tbl-cap: "Full posterior summary for M3 (hierarchical prior genre model), estimated in non-centred form. `sum_within` and `sum_between` are the common genre effects γ~W~ and γ~B~ (the centres of the distributions from which the genre coefficients are drawn), estimated as slopes on the summed genre exposures; the standard deviations of the two genre terms are τ~within~ and τ~between~, the spread of the genre coefficients around them. The genre coefficients `gh_{genre}_within` and `gh_{genre}_between` are γ plus each genre's deviation, computed at each posterior draw."
+
+# Non-centred M3 (manuscript chunk h2-hier-fit): beta_g = gamma + r_g, with
+# gamma = b_sum_* and r_g the multi-membership genre intercepts. Also used for M3-D.
+m3_parts <- function(model) {
+  vars <- brms::variables(model)
+  grp <- function(prefix) {
+    hit <- grep(sprintf("^sd_mm%s1%s2.*__Intercept$", prefix, prefix), vars, value = TRUE)
+    stopifnot(length(hit) == 1)
+    sub("^sd_(.*)__Intercept$", "\\1", hit)
+  }
+  gw <- grp("gW_"); gb <- grp("gB_")
+  r_of <- function(g) vars[startsWith(vars, paste0("r_", g, "["))]
+  lev <- function(cols, g) sub(",Intercept\\]$", "", sub(paste0("r_", g, "["), "", cols, fixed = TRUE))
+  rw <- r_of(gw); rb <- r_of(gb)
+  stopifnot(length(rw) == 14, length(rb) == 14, identical(lev(rw, gw), lev(rb, gb)))
+  genres <- lev(rw, gw)
+  dr <- posterior::as_draws_df(model, variable = c("b_sum_within", "b_sum_between", rw, rb))
+  beta <- c(
+    setNames(lapply(rw, function(v) dr$b_sum_within + dr[[v]]), paste0("gh_", genres, "_within")),
+    setNames(lapply(rb, function(v) dr$b_sum_between + dr[[v]]), paste0("gh_", genres, "_between"))
+  )
+  list(gw = gw, gb = gb,
+       draws = posterior::as_draws_df(as.data.frame(c(
+         beta, list(.chain = dr$.chain, .iteration = dr$.iteration, .draw = dr$.draw)))))
+}
+m3_tt <- function(model) {
+  parts <- m3_parts(model)
+  brms_summary_tt(model,
+                  extra_draws   = parts$draws,
+                  extra_section = "Genre coefficients (γ + genre deviation, per draw)",
+                  group_labels  = setNames(c("genre, within-person (sd = τ within)",
+                                             "genre, between-person (sd = τ between)"),
+                                           c(parts$gw, parts$gb)))
+}
+m3_tt(h2_hier_model)
+```
+
+# M4: Multi-Membership (H2)
+
+```{r}
+#| label: tbl-supp-m4
+#| tbl-cap: "Full posterior summary for M4 (multi-membership genre model). Group-level standard deviations for the `mm()` term are the genre heterogeneity parameters (σ~s~ within and between)."
+
+brms_summary_tt(h2_mm_model)
+```
+
+# Daily-Timescale Models
+
+The daily models (manuscript, Results and Appendix D, Daily-Timescale Analysis) have daily life
+satisfaction, answered on a 0–100 slider, as the outcome. Slopes are in slider points per hour of
+play, and the region of practical equivalence is ±1 slider point per hour. Each fit is loaded from
+`models/daily/`, summarised and released again before the next, to keep memory use low.
+
+```{r}
+#| label: supp-daily-load
+#| include: false
+
+daily_tt <- function(name, fn = brms_summary_tt) {
+  fit <- readRDS(here("models/daily", paste0(name, ".rds")))
+  out <- fn(fit)
+  rm(fit); invisible(gc())
+  out
+}
+```
+
+## M1-D: Total Playtime
+
+```{r}
+#| label: tbl-supp-d-m1
+#| tbl-cap: "Full posterior summary for M1-D (daily total playtime model)."
+
+daily_tt("m1_daily_ls")
+```
+
+## M2-D: Independent Genre Coefficients
+
+```{r}
+#| label: tbl-supp-d-m2
+#| tbl-cap: "Full posterior summary for M2-D (daily independent-coefficient genre model)."
+
+daily_tt("m2_daily_ls")
+```
+
+## M3-D: Hierarchical Prior
+
+```{r}
+#| label: tbl-supp-d-m3
+#| tbl-cap: "Full posterior summary for M3-D (daily hierarchical prior genre model), estimated in non-centred form as M3. The genre coefficients are γ plus each genre's deviation, computed at each posterior draw."
+
+daily_tt("m3_daily_ls", m3_tt)
+```
+
+## M4-D: Multi-Membership
+
+```{r}
+#| label: tbl-supp-d-m4
+#| tbl-cap: "Full posterior summary for M4-D (daily multi-membership genre model)."
+
+daily_tt("m4_daily_mm_ls")
+```
+
+## Sensitivity Refits of M1-D
+
+The four sensitivity refits of M1-D are described in Appendix D of the manuscript (Daily-Timescale
+Analysis).
+
+```{r}
+#| label: tbl-supp-d-ar
+#| tbl-cap: "M1-D with first-order autocorrelated residuals and a within-person day trend."
+
+daily_tt("m1_daily_ls_ar")
+```
+
+```{r}
+#| label: tbl-supp-d-wh
+#| tbl-cap: "M1-D adjusted for the length of the same-day window."
+
+daily_tt("m1_daily_ls_wh")
+```
+
+```{r}
+#| label: tbl-supp-d-xfl
+#| tbl-cap: "M1-D without the Xbox sessions recorded with date-only timestamps."
+
+daily_tt("m1_daily_ls_xfl")
+```
+
+```{r}
+#| label: tbl-supp-d-full
+#| tbl-cap: "M1-D on all responses, with the excluded responses kept and unobserved play scored as zero."
+
+daily_tt("m1_daily_ls_full")
+```
+
+# Spread Descriptors with Credible Intervals
+
+```{r}
+#| label: supp-spread-descriptors
+#| include: false
+
+# The printed values are computed in manuscript.qmd, with the models, and handed
+# over by its chunk `supplement-handover`, so that this section shows exactly the
+# values behind the manuscript's hypothesis-summary table. The manuscript's chunk
+# h2-mm-sigma guards the comparison of M2's upper bound with M3's below.
+spread_path <- here("data/processed/supplement/spread_descriptors.rds")
+if (!file.exists(spread_path)) {
+  stop("Render manuscript.qmd first: it writes ", spread_path)
+}
+list2env(readRDS(spread_path), envir = environment())
+```
+
+The manuscript describes the size of the genre differences by three spread statistics and, for
+each, by the expected number of the 14 genres more than 0.06 from the average genre effect, the
+share of genre pairs more than 0.06 apart, and the share of the genre-effect distribution outside
+the ROPE (manuscript, Appendix C, Spread Descriptors). Its hypothesis-summary table gives the
+posterior means. This section adds their credible intervals.
+
+The spread statistic of M2, the SD of its 14 independently estimated coefficients at each posterior draw of the Bayesian fit, was not preregistered. Within persons, it averaged `r txt_genre_sd_mean` (95% CI: \[`r txt_genre_sd_ci_lo`, `r txt_genre_sd_ci_hi`\]). It implied that `r txt_genre_share_mean_pct`% of genres (95% CI \[`r txt_genre_share_ci_lo_pct`%, `r txt_genre_share_ci_hi_pct`%\]) lay more than 0.06 from the average genre effect, an expected `r txt_genre_share_n_genres` of the 14, and that `r txt_genre_pair_mean_pct`% of genre pairs (95% CI \[`r txt_genre_pair_ci_lo_pct`%, `r txt_genre_pair_ci_hi_pct`%\]) differed by more than 0.06. Between persons, it averaged `r txt_genre_bsd_mean` (95% CI: \[`r txt_genre_bsd_ci_lo`, `r txt_genre_bsd_ci_hi`\]), which implied that `r txt_genre_b_share_mean_pct`% of genres (95% CI \[`r txt_genre_b_share_ci_lo_pct`%, `r txt_genre_b_share_ci_hi_pct`%\]) lay more than 0.06 from the average genre effect, an expected `r txt_genre_b_share_n_genres` of the 14, and that `r txt_genre_b_pair_mean_pct`% of genre pairs (95% CI \[`r txt_genre_b_pair_ci_lo_pct`%, `r txt_genre_b_pair_ci_hi_pct`%\]) differed by more than 0.06, and its upper credible bound was more than twice that of M3's τ~between~. The means of the 14 M2 coefficients were `r txt_m2_mean_within` (95% CI: \[`r txt_m2_mean_within_ci_lo`, `r txt_m2_mean_within_ci_hi`\]) within persons and `r txt_m2_mean_between` (95% CI: \[`r txt_m2_mean_between_ci_lo`, `r txt_m2_mean_between_ci_hi`\]) between persons, against M3's common genre effects γ~W~ and γ~B~ in the Results of the manuscript.
+
+Under M3, the share of the genre-effect distribution outside the ROPE was `r txt_tau_rope_out_mean_pct`% within persons (95% CI: \[`r txt_tau_rope_out_ci_lo_pct`%, `r txt_tau_rope_out_ci_hi_pct`%\]) and `r txt_tau_rope_out_b_mean_pct`% between persons (95% CI: \[`r txt_tau_rope_out_b_ci_lo_pct`%, `r txt_tau_rope_out_b_ci_hi_pct`%\]). The share was `r txt_genre_rope_out_mean_pct`% under M2 (95% CI: \[`r txt_genre_rope_out_ci_lo_pct`%, `r txt_genre_rope_out_ci_hi_pct`%\]) and `r txt_sigma_sw_rope_out_mean_pct`% under M4 (95% CI: \[`r txt_sigma_sw_rope_out_ci_lo_pct`%, `r txt_sigma_sw_rope_out_ci_hi_pct`%\]) within persons, and `r txt_genre_rope_out_b_mean_pct`% under M2 (95% CI: \[`r txt_genre_rope_out_b_ci_lo_pct`%, `r txt_genre_rope_out_b_ci_hi_pct`%\]) and `r txt_sigma_sb_rope_out_mean_pct`% under M4 (95% CI: \[`r txt_sigma_sb_rope_out_ci_lo_pct`%, `r txt_sigma_sb_rope_out_ci_hi_pct`%\]) between persons. The M2 shares were inflated by the wide intervals of rarely played genres, and the M4 shares reflected uncertainty in both the spread and the overall playtime slope.
+
+# Multiple Imputation: Distributional Check
+
+```{r}
+#| label: fig-supp-imp-density
+#| fig-cap: "Multiple-imputation distributional check. Observed grand-mean-centred SWEMWBS values (black) against imputed values in 20 of the imputed datasets (thin orange). A subset is shown so the observed curve stays visible, and all imputed datasets behave alike."
+#| fig-alt: "Density curves of grand-mean-centred SWEMWBS, with the observed values as a thick black curve and the values imputed in 20 of the imputed datasets as thin orange curves. The imputed curves closely follow the observed one across the whole range."
+#| fig-width: 7
+#| fig-height: 3.5
+
+# Saved output of the imputation run by manuscript.qmd (chunk imputation-functions).
+imp_meta <- readRDS(here("data/processed/imputation/imp_wemwbs.rds"))
+imp_vals_df <- imp_meta$imp$imp$wemwbs_c
+n_imp_show  <- 20
+stopifnot(ncol(imp_vals_df) >= n_imp_show, nrow(imp_vals_df) > 0)
+
+obs_dens_df <- tibble(wemwbs_c = na.omit(imp_meta$imp$data$wemwbs_c))
+imp_dens_df <- imp_vals_df[, seq_len(n_imp_show)] |>
+  as.data.frame() |>
+  pivot_longer(everything(), names_to = "imputation", values_to = "wemwbs_c")
+
+imp_mean_all <- mean(as.matrix(imp_vals_df))
+imp_sd_all   <- sd(as.matrix(imp_vals_df))
+obs_sd       <- sd(obs_dens_df$wemwbs_c)
+
+# Guards for the fixed prose below: imputed values are distributionally close to
+# the observed data (centred scale).
+stopifnot(abs(imp_mean_all) < 0.1, abs(imp_sd_all - obs_sd) < 0.1)
+
+ggplot() +
+  geom_density(
+    data = imp_dens_df,
+    aes(x = wemwbs_c, group = imputation, colour = "Imputed"),
+    linewidth = 0.3
+  ) +
+  geom_density(
+    data = obs_dens_df,
+    aes(x = wemwbs_c, colour = "Observed"),
+    linewidth = 1.1
+  ) +
+  scale_colour_manual(NULL, values = c(
+    Observed = "black",
+    Imputed  = scales::alpha("#D55E00", 0.4)
+  )) +
+  theme_minimal(base_size = 11) +
+  labs(x = "Grand-mean-centred SWEMWBS", y = "Density") +
+  theme(legend.position = "bottom")
+```
+
+The central plausibility check for the imputation model is distributional. Imputed wellbeing
+values should occupy the same range as the observed data and differ from it only in ways
+explicable by which participants are missing, not by model artefacts. The figure shows the imputed
+values to be distributionally almost indistinguishable from the observed data. Pooled across all
+`r ncol(imp_vals_df)` imputations, the imputed values had mean `r sprintf("%.3f", imp_mean_all)` and
+SD `r sprintf("%.2f", imp_sd_all)` on the centred scale, against an observed mean of 0 (by
+construction) and SD of `r sprintf("%.2f", obs_sd)`. The imputation model neither compressed the
+outcome's variance nor shifted nonresponders' imputed wellbeing to implausible regions of the scale.
+
+# M4 Parameter Recovery Simulation
+
+This section reports the parameter-recovery simulation that Appendix C of the manuscript summarises. It reads the saved output of `R/sim_mm_recovery.R`, which fits the manuscript's own M4 code to synthetic data.
+
+```{r}
+#| label: sim-setup
+#| include: false
+
+library(readr)
+library(stringr)
+
+# Outputs of R/sim_mm_recovery.R (run that script first). This section reads them
+# only; nothing is fitted here.
+out_dir <- Sys.getenv("SIM_OUT_DIR", here("data/processed/sim_recovery"))
+needed  <- c("run_info.rds", "recovery_summary.csv", "recovery_by_rep.csv",
+             "genre_recovery.csv", "diagnostics.csv", "stancode_sim_m4.stan",
+             "reps/rep_001.rds")
+missing <- needed[!file.exists(file.path(out_dir, needed))]
+if (length(missing)) {
+  stop(sprintf("Missing in %s: %s. Run `Rscript R/sim_mm_recovery.R` first.",
+               out_dir, paste(missing, collapse = ", ")))
+}
+
+run_info  <- readRDS(file.path(out_dir, "run_info.rds"))
+summ      <- read_csv(file.path(out_dir, "recovery_summary.csv"), show_col_types = FALSE)
+by_rep    <- read_csv(file.path(out_dir, "recovery_by_rep.csv"), show_col_types = FALSE)
+genre_rec <- read_csv(file.path(out_dir, "genre_recovery.csv"), show_col_types = FALSE)
+diag      <- read_csv(file.path(out_dir, "diagnostics.csv"), show_col_types = FALSE)
+rep1      <- readRDS(file.path(out_dir, "reps", "rep_001.rds"))
+
+n_reps   <- max(by_rep$rep)
+n_params <- nrow(summ)
+stopifnot(n_distinct(summ$parameter) == n_params, all(summ$n_reps == n_reps))
+# The text below says that every simulated wave has a wellbeing score, as in the
+# analysed data (Open Play v1.3.1 has no incomplete SWEMWBS in the analysed waves).
+stopifnot(run_info$p_missing_y == 0)
+
+# The simulation ran the manuscript's four M4 chunks, recorded in chunks_used.R.
+# Their code, without comments and chunk options, must still match the manuscript.
+code_lines <- function(x) {
+  x <- sub("\\s+$", "", x)
+  x[nzchar(x) & !grepl("^\\s*#", x)]
+}
+ms_lines <- readLines(here("manuscript.qmd"))
+chunk_code <- function(label) {
+  start <- which(ms_lines == paste0("#| label: ", label))
+  stopifnot(length(start) == 1)
+  open  <- max(grep("^```\\{r", ms_lines[seq_len(start)]))
+  close <- start + which(ms_lines[(start + 1):length(ms_lines)] == "```")[1]
+  ms_lines[(open + 1):(close - 1)]
+}
+stopifnot(identical(
+  code_lines(readLines(file.path(out_dir, "chunks_used.R"))),
+  code_lines(unlist(lapply(run_info$chunk_labels, chunk_code)))
+))
+
+param_labels <- c(
+  Intercept       = "Intercept",
+  beta_within     = "beta_within (within-person playtime slope)",
+  beta_between    = "beta_between (between-person playtime slope)",
+  sigma_u0        = "sigma_u0 (person intercept SD)",
+  sigma_u1        = "sigma_u1 (person slope SD)",
+  rho_u           = "rho_u (person intercept-slope correlation)",
+  sigma_s_within  = "sigma_s_within (genre SD, within-person slope)",
+  sigma_s_between = "sigma_s_between (genre SD, between-person slope)",
+  rho_s           = "rho_s (correlation of the genre adjustments)",
+  sigma           = "sigma (residual SD)"
+)
+stopifnot(setequal(names(param_labels), summ$label))
+
+genre_display <- function(slug) {
+  special <- c(role_playing_rpg = "Role-playing", hack_and_slash_beat_em_up = "Hack & Slash / Beat 'em Up",
+               point_and_click = "Point-and-Click", visual_novel = "Visual Novel")
+  unname(ifelse(slug %in% names(special), special[slug], str_to_title(slug)))
+}
+```
+
+## Purpose
+
+M4 in the manuscript lets every genre adjust the playtime-wellbeing slope through `brms::mm()`. This simulation checks two things. The first is technical: the manuscript passes the genres to `mm()` in an unusual layout, and we want to know that `brms` estimates the model correctly in that layout. The second is substantive: we want to know whether the final specification of M4 recovers known values at a modest sample size, in particular the two genre standard deviations and their correlation, which describe how much genres differ in M4.
+
+**The layout.** In the usual multi-membership tutorials (e.g., [Franke](https://michael-franke.github.io/Bayesian-Regression/practice-sheets/03c-multi-membership.html), [Rentz 2025](https://bradleyrentz.com/blog/2025/04/28/multimembership_brms_tutorial/)), the group labels vary from row to row:
+
+| Row | g1 | g2 | w1 | w2 |
+|-----|----|----|----|----|
+| 1   | teacher_3 | teacher_1 | 0.6 | 0.4 |
+| 2   | teacher_5 | teacher_4 | 0.3 | 0.7 |
+
+In our data the genre columns are constant (every row has `g_1 = "adventure"`, `g_2 = "arcade"`, and so on up to `g_14`), and all variation sits in the weights:
+
+| Row | g1 | g2 | ... | g14 | w1 | w2 | ... | w14 |
+|-----|----|----|-----|-----|----|----|-----|-----|
+| 1   | adventure | arcade | ... | visual_novel | 0.67 | 0.00 | ... | 0.33 |
+| 2   | adventure | arcade | ... | visual_novel | 0.00 | 0.50 | ... | 0.50 |
+
+The two layouts describe the same model. For each observation `brms` adds `sum_g(w_g * r_g * x)` to the linear predictor, where `r_g` is the genre's slope adjustment and `x` the playtime predictor. The labels only tell `brms` which genre effects exist; the weights decide how much each genre contributes to a given observation. The simulation tests this directly, because the synthetic data are passed to `mm()` in exactly the manuscript's layout.
+
+## Identical Model Code
+
+The synthetic data are fitted with the manuscript's own code. `R/sim_mm_recovery.R` purls `manuscript.qmd` and evaluates four of its chunks on simulated input that has the same shape as the real input: `model-data` (person-mean centring of total playtime), `mm-data-setup` (the constant genre columns and the weights), `mm-formula-setup` (the formula) and `h2-mm-fit` (the `brm()` call). The weights are therefore the manuscript's: each genre's share of the wave's summed genre exposure, and 1/`r length(run_info$genre_share)` for every genre in waves without genre-labelled play. The `brm()` call has no `prior` argument, so the brms defaults apply, as in the manuscript: flat priors on the coefficients, Student-t(3, median, 2.5) on the intercept, half-Student-t(3, 0, 2.5) on all standard deviations and on sigma, and LKJ(1) on both correlation matrices. Only three arguments of the call are changed: the number of iterations, the seed and the file the fit is saved to (the simulation saves no fits).
+
+The formula fitted to every synthetic dataset is
+
+```{r}
+#| label: sim-formula
+#| echo: false
+#| comment: ""
+cat(strwrap(run_info$formula, width = 90, exdent = 2), sep = "\n")
+```
+
+```{r}
+#| label: tbl-sim-sampler
+#| tbl-cap: "Sampler settings of the manuscript fit (chunk h2-mm-fit) and of the simulation fits."
+#| echo: false
+
+ms <- run_info$ms_sampler
+tibble(
+  Setting    = c("Chains", "Iterations per chain", "Warmup", "adapt_delta", "max_treedepth", "Seed"),
+  Manuscript = c(ms$chains, ms$iter, ms$warmup, ms$control$adapt_delta,
+                 ms$control$max_treedepth, ms$seed),
+  Simulation = c(ms$chains, run_info$sim_iter, run_info$sim_warmup, ms$control$adapt_delta,
+                 ms$control$max_treedepth, NA)
+) |>
+  mutate(across(c(Manuscript, Simulation), as.character),
+         Simulation = ifelse(Setting == "Seed", sprintf("%d + replication", ms$seed), Simulation)) |>
+  tt()
+```
+
+The simulation runs `r run_info$sim_iter` iterations per chain (`r run_info$sim_warmup` warmup) instead of the manuscript's `r ms$iter` (`r ms$warmup` warmup) to keep the run time manageable; the posterior summaries used here (means and 95% intervals) need far fewer draws than that. The run used brms `r run_info$brms_version` and the chunk code of `manuscript.qmd` with md5 `r run_info$manuscript_md5` (the evaluated chunks are saved in `chunks_used.R` next to the results, and every render of this supplement checks that their code, comments aside, still matches the manuscript). As a check of the claim that the model is the same, the Stan program generated for the first synthetic dataset was compared with the Stan program of M4 on the real data (14 October 2026, brms 2.23.0, `make_stancode()` only): the two programs were identical line for line; only the data passed to them differ. The location of the default intercept prior is the median outcome rounded to one decimal, computed from each dataset as in the manuscript, so in some replications it is 3.2 or 3.4 instead of 3.3; the rest of the program does not depend on the data.
+
+## Data-Generating Process
+
+Each replication simulates `r run_info$n_persons` participants with `r run_info$n_waves` waves each. The playtime input is built to resemble the real data:
+
+- each participant has a habitual playtime (log-normal, mean about 1.7 hours/day) and a share of waves with any play (about 85% on average);
+- in waves with play, playtime varies around the habitual level, and each of the 14 genres is played with a participant-specific probability centred on the share of real person-waves that include that genre (e.g., adventure `r sprintf("%.0f%%", 100 * run_info$genre_share[["adventure"]])`, visual novel `r sprintf("%.0f%%", 100 * run_info$genre_share[["visual_novel"]])`);
+- a genre's exposure is a random fraction of the wave's playtime, so that, as in the real data, the summed genre hours of a wave are about twice its playtime (a game carries several genre labels);
+- `r sprintf("%.1f%%", 100 * run_info$p_unlabelled)` of waves have play without any genre label, and every wave has a wellbeing score, as in the analysed data. The first rate is about half the real one, so that the manuscript's guard in `mm-data-setup` (fewer than 20% of the uniform-weight waves contain play) rarely fails. It can still fail by chance; such an input is redrawn with a new seed, and @tbl-sim-diagnostics shows how many draws each replication needed.
+
+After the manuscript chunks have built the centred predictors and the weights, the outcome is generated from the model that M4 assumes:
+
+$$
+y_{it} = \beta_0 + (\beta_W + u_{1i})\, x^W_{it} + \beta_B\, x^B_i + u_{0i}
+  + \sum_{g} w_{itg} \left( s^W_g\, x^W_{it} + s^B_g\, x^B_i \right) + \varepsilon_{it},
+$$
+
+with person effects $(u_{0i}, u_{1i})$ drawn from a bivariate normal with SDs $\sigma_{u0}, \sigma_{u1}$ and correlation $\rho_u$, genre adjustments $(s^W_g, s^B_g)$ drawn from a bivariate normal with SDs $\sigma_{s,W}, \sigma_{s,B}$ and correlation $\rho_s$, and residuals with SD $\sigma$. New person effects, genre adjustments and playtime are drawn in every replication.
+
+```{r}
+#| label: tbl-sim-true-params
+#| tbl-cap: "True values of the simulation (SWEMWBS item-mean scale, 1 to 5; slopes per hour/day)."
+#| echo: false
+
+truth <- run_info$truth
+tibble(
+  Parameter = unname(param_labels[c("Intercept", "beta_within", "beta_between", "sigma_u0",
+                                    "sigma_u1", "rho_u", "sigma_s_within", "sigma_s_between",
+                                    "rho_s", "sigma")]),
+  `True value` = unlist(truth[c("intercept", "beta_within", "beta_between", "sigma_u0",
+                                "sigma_u1", "rho_u", "sigma_s_within", "sigma_s_between",
+                                "rho_s", "sigma")])
+) |> tt()
+```
+
+The intercept is the mean SWEMWBS score of the real sample, and the person and residual SDs are typical for the 1 to 5 scale. The genre SDs of 0.04 are small, below the ROPE of 0.06 per hour/day, so the simulation asks whether the model can recover genre heterogeneity of the size the study is likely to meet, not a large effect. The correlation $\rho_s$ is informed by only 14 genres, so its interval is expected to be wide.
+
+## Results
+
+The criterion for recovery is that the true value lies inside the 95% credible interval. With `r n_params` parameters, a single replication misses at least one of them with probability `r sprintf("%.2f", 1 - 0.95^n_params)` (1 − 0.95^`r n_params`^) even when the model is correct, so one miss in one replication is not evidence of a problem; coverage across replications near 95% and a bias that is small relative to the interval width are the relevant summaries. This run has `r n_reps` replication`r if (n_reps > 1) "s" else ""`.
+
+### Parameter Recovery
+
+```{r}
+#| label: tbl-sim-recovery
+#| tbl-cap: "Parameter recovery. Posterior mean and 95% credible interval (averaged over replications when there are several); Covered = replications whose 95% interval contains the true value; bias and RMSE of the posterior mean."
+#| echo: false
+
+summ |>
+  transmute(
+    Parameter = unname(param_labels[label]),
+    True = true, `Posterior mean` = mean, `CrI lower` = ci_lo, `CrI upper` = ci_hi,
+    Covered = sprintf("%d / %d", n_covered, n_reps),
+    Bias = bias, RMSE = rmse
+  ) |>
+  mutate(across(where(is.numeric), \(x) round(x, 3))) |>
+  tt()
+```
+
+```{r}
+#| label: fig-sim-recovery
+#| fig-cap: "Posterior means and 95% credible intervals for every replication (one row per replication), with the true value as a green line. Panels have their own x-axis."
+#| fig-alt: "Ten panels, one per model parameter, each showing the posterior mean and 95% credible interval from each of the 20 replications against a green line at the true value. The four intervals that miss the true value are drawn in red, three for the person intercept SD and one for the between-person playtime slope."
+#| fig-width: 9
+#| fig-height: 7
+#| echo: false
+
+# Alt text: the intervals that miss the true value
+missed <- table(by_rep$label[!by_rep$covered])
+stopifnot(identical(as.vector(missed[c("sigma_u0", "beta_between")]), c(3L, 1L)), sum(missed) == 4)
+
+by_rep |>
+  mutate(label = factor(label, levels = names(param_labels))) |>
+  ggplot(aes(x = mean, y = factor(rep))) +
+  geom_vline(aes(xintercept = true), colour = "forestgreen", linewidth = 0.9) +
+  geom_linerange(aes(xmin = ci_lo, xmax = ci_hi, colour = covered), linewidth = 0.7) +
+  geom_point(aes(colour = covered), size = 1.8) +
+  scale_colour_manual(values = c(`TRUE` = "black", `FALSE` = "firebrick"),
+                      labels = c(`TRUE` = "covered", `FALSE` = "not covered"), name = NULL) +
+  scale_y_discrete(breaks = as.character(c(1, 5, 10, 15, 20))) +
+  facet_wrap(~ label, scales = "free_x", ncol = 2) +
+  labs(x = "Estimate", y = "Replication") +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.major.y = element_blank(), legend.position = "bottom")
+```
+
+### Genre Standard Deviations and Their Correlation
+
+```{r}
+#| label: fig-sim-genre-hyper
+#| fig-cap: "Posterior distributions of the two genre SDs and their correlation in replication 1. Green line: true value. The dashed curve in the correlation panel is the LKJ(1) prior, which for a 2 x 2 correlation matrix is uniform on (-1, 1)."
+#| fig-alt: "Three histograms of posterior draws in replication 1, for the two genre SDs and their correlation, each with a green line at the true value. Both SD posteriors include their true values. The correlation posterior spreads over almost the whole range from −1 to 1, so the data say little about it."
+#| fig-width: 9
+#| fig-height: 3.5
+#| echo: false
+
+hyper_true <- tibble(param = c("sigma_s_within", "sigma_s_between", "rho_s"),
+                     true  = unlist(truth[c("sigma_s_within", "sigma_s_between", "rho_s")]))
+
+# Alt text: both genre SDs covered in replication 1, and rho_s spans most of [-1, 1]
+sd_ci <- sapply(rep1$hyper_draws[c("sigma_s_within", "sigma_s_between")],
+                quantile, probs = c(0.025, 0.975))
+stopifnot(all(sd_ci[1, ] < hyper_true$true[1:2], sd_ci[2, ] > hyper_true$true[1:2]),
+          diff(quantile(rep1$hyper_draws$rho_s, c(0.025, 0.975))) > 1.5)
+rep1$hyper_draws |>
+  pivot_longer(everything(), names_to = "param", values_to = "value") |>
+  mutate(param = factor(param, levels = hyper_true$param)) |>
+  ggplot(aes(x = value)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 60, fill = "steelblue", alpha = 0.6) +
+  geom_density(linewidth = 0.6) +
+  geom_hline(data = tibble(param = factor("rho_s", levels = hyper_true$param), y = 0.5),
+             aes(yintercept = y), linetype = "dashed") +
+  geom_vline(data = hyper_true |> mutate(param = factor(param, levels = hyper_true$param)),
+             aes(xintercept = true), colour = "forestgreen", linewidth = 1) +
+  facet_wrap(~ param, scales = "free") +
+  labs(x = NULL, y = "Density") +
+  theme_minimal(base_size = 11)
+```
+
+### Genre-Level Slope Adjustments
+
+```{r}
+#| label: fig-sim-genre-slopes
+#| fig-cap: "Genre-specific slope adjustments in replication 1: posterior means with 95% credible intervals (black) and the true values drawn for this replication (green diamonds). Estimates are partially pooled towards zero."
+#| fig-alt: "Two panels, for the within-person and the between-person slope, showing the slope adjustment of each of the 14 genres in replication 1 as a posterior mean with its 95% credible interval and the true value as a green diamond. Every interval includes its true value."
+#| fig-width: 9
+#| fig-height: 5
+#| echo: false
+
+# Alt text: every interval in replication 1 covers its true value
+stopifnot(all(genre_rec$covered[genre_rec$rep == 1]), sum(genre_rec$rep == 1) == 28)
+
+genre_rec |>
+  filter(rep == 1) |>
+  mutate(slope = factor(slope, levels = c("total_within", "total_between"),
+                        labels = c("Within-person slope", "Between-person slope")),
+         genre = genre_display(genre)) |>
+  ggplot(aes(x = mean, y = reorder(genre, true))) +
+  geom_vline(xintercept = 0, linetype = "dashed", alpha = 0.4) +
+  geom_linerange(aes(xmin = ci_lo, xmax = ci_hi), linewidth = 0.6, alpha = 0.6) +
+  geom_point(size = 2.2) +
+  geom_point(aes(x = true), shape = 18, size = 3.2, colour = "forestgreen") +
+  facet_wrap(~ slope) +
+  labs(x = "Genre adjustment to the slope (per hour/day)", y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid.major.y = element_blank())
+```
+
+```{r}
+#| label: tbl-sim-genre-coverage
+#| tbl-cap: "Coverage of the genre-specific adjustments: share of the 14 genre adjustments (per slope type) whose 95% credible interval contains the value drawn for that replication, pooled over replications."
+#| echo: false
+
+genre_rec |>
+  group_by(Slope = recode(slope, total_within = "Within-person", total_between = "Between-person")) |>
+  summarise(`Adjustments` = n(), Covered = sum(covered),
+            Coverage = round(mean(covered), 3), .groups = "drop") |>
+  tt()
+```
+
+### Convergence Diagnostics
+
+```{r}
+#| label: tbl-sim-diagnostics
+#| tbl-cap: "MCMC diagnostics per replication. Input draws: number of simulated inputs needed to pass the guard in mm-data-setup (1 = the first draw passed). ESS: smallest bulk and tail effective sample size over the parameters in the recovery table. Minutes: wall-clock time of the fit, and the run time of the slowest chain."
+#| echo: false
+
+diag |>
+  transmute(
+    Replication = rep, Observations = n_obs, `Input draws` = n_input_draws,
+    `Uniform-weight waves (with play)` = sprintf("%d (%d)", n_uniform, n_uniform_play),
+    `Max R-hat` = sprintf("%.3f", max_rhat), Divergent = n_divergent,
+    `Max treedepth hits` = n_max_treedepth,
+    `Min ESS bulk / tail` = sprintf("%.0f / %.0f", min_ess_bulk, min_ess_tail),
+    `Minutes (wall / slowest chain)` = sprintf("%.0f / %.0f", wall_minutes, chain_minutes_max)
+  ) |>
+  tt()
+```
+
+## Conclusion
+
+Across `r n_reps` replication`r if (n_reps > 1) "s" else ""`, the 95% credible interval contained the true value in `r sum(summ$n_covered)` of `r n_params * n_reps` parameter checks; for the three genre parameters (sigma_s_within, sigma_s_between and rho_s) the count is `r sum(summ$n_covered[summ$label %in% c("sigma_s_within", "sigma_s_between", "rho_s")])` of `r 3 * n_reps`. For the individual genre adjustments it is `r sum(genre_rec$covered)` of `r nrow(genre_rec)`. The fits had `r sum(diag$n_divergent)` divergent transitions in total and a largest R-hat of `r sprintf("%.3f", max(diag$max_rhat))`. @tbl-sim-recovery gives the bias of each posterior mean.
+
+The data were passed to `mm()` in the manuscript's layout, with constant genre columns and all variation in the weights, and fitted with the manuscript's formula, priors and sampler control, so these results apply to M4 as it is estimated in the manuscript, at the simulated sample size. Two features of the design should be kept in mind when reading them. First, with 14 genres the genre SDs and especially their correlation are estimated from few units; wide intervals for these parameters reflect that, not a failure of the model. Second, the individual genre adjustments are partially pooled towards zero, so their posterior means are expected to be smaller in magnitude than the drawn values; coverage, not the size of the point estimates, is the relevant check for them.

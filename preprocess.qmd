@@ -1,0 +1,1877 @@
+---
+title: "Preprocessing: from the Open Play release to the analysis data"
+subtitle: "Playtime–wellbeing associations are practically null and vary little across video game genres"
+format:
+  html:
+    toc: true
+    toc-depth: 2
+    code-fold: false
+    embed-resources: true
+execute:
+  cache: false
+  echo: true
+  warning: false
+---
+
+This document turns the Open Play release (`make data`: the clean files in `data/clean/` and the raw
+biweekly survey file in `data/raw/`) into the files that `manuscript.qmd` analyses. Every exclusion and
+every data step of the study is in this document, in the order in which it is applied; the manuscript
+reads the outputs and fits the models. Render it once after `make data`:
+
+```bash
+quarto render preprocess.qmd
+```
+
+| Step | Output |
+|---|---|
+| 1. Baseline days | `data/reference/baseline_days.csv` |
+| 2. Sample, genres, waves (biweekly) | `data/processed/genre_wave_long.csv`, `total_playtime.csv`, `game_metadata_long.csv` |
+| 3. Primary-genre attribution | `data/processed/genre_wave_long_primary.csv` |
+| 4. Daily diary frame | `data/processed/daily/diary_analysis.csv`, `genre_day_long.csv`, `daily_model_frame.csv`, `marginals_report.txt` |
+
+```{r}
+#| label: setup
+#| message: false
+library(here)
+library(tidyverse)
+library(data.table)
+```
+
+# 1. Baseline days
+
+Telemetry is assigned to the six 14-day study waves from each participant's scheduled wave-1 day,
+`ideal_baseline_day`. Open Play releases from v1.2.5 no longer ship that column, but it is a
+deterministic function of the raw biweekly survey timestamps (the release's `data-process.qmd`, chunk
+`preprocess-biweekly-survey`): a response's day runs from 4 a.m. to 4 a.m.; every observed day of a
+participant is a candidate baseline and is scored by the number of distinct waves it yields on a 14-day
+grid (a response counts when it lies within 7 days of a grid point, one response per wave); the candidate
+with the most valid waves is the baseline, ties going to the earliest day. The chunk below applies that
+rule to the release's raw biweekly file and stops unless the derived waves reproduce the release's clean
+biweekly file row for row, so the baseline is exactly the one the release itself used.
+
+```{r}
+#| label: baseline-days
+RAW_PATH   <- here("data/raw/survey_biweekly_raw.csv.gz")
+CLEAN_PATH <- here("data/clean/survey_biweekly.csv.gz")
+OUT_PATH   <- here("data/reference/baseline_days.csv")
+
+for (p in c(RAW_PATH, CLEAN_PATH)) {
+  if (!file.exists(p)) stop("Missing ", p, "; run `make data` first.")
+}
+
+raw <- read_csv(RAW_PATH, show_col_types = FALSE, guess_max = Inf, progress = FALSE)
+stopifnot(all(c("pid", "wave", "date", "bangs_failed_att_check") %in% names(raw)),
+          inherits(raw$date, "POSIXct"))
+
+# --- data-process.qmd, chunk preprocess-biweekly-survey ----------------------
+base <- raw |>
+  filter(!bangs_failed_att_check) |>
+  mutate(baseline_day = as.Date(date) - if_else(hour(date) < 4, 1L, 0L))
+
+best <- base |>
+  distinct(pid, ideal_baseline_day = baseline_day) |>
+  inner_join(base |> select(pid, baseline_day, date), by = "pid",
+             relationship = "many-to-many") |>
+  mutate(
+    delta_days = as.integer(baseline_day - ideal_baseline_day),
+    dpw = 1L + as.integer(round(delta_days / 14))
+  ) |>
+  filter(between(dpw, 1L, 30L), abs(delta_days - 14L * (dpw - 1L)) <= 7L) |>
+  group_by(pid, ideal_baseline_day, dpw) |>
+  slice_min(date, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  count(pid, ideal_baseline_day, name = "n_valid") |>
+  group_by(pid) |>
+  arrange(desc(n_valid), ideal_baseline_day) |>
+  slice(1) |>
+  ungroup()
+
+derived <- base |>
+  left_join(best, by = "pid") |>
+  mutate(
+    delta_days_final = as.integer(baseline_day - ideal_baseline_day),
+    wave = 1L + as.integer(round(delta_days_final / 14))
+  ) |>
+  filter(between(wave, 1L, 30L), abs(delta_days_final - 14L * (wave - 1L)) <= 7L) |>
+  group_by(pid, wave) |>
+  slice_min(date, n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  select(pid, wave, date) |>
+  arrange(pid, wave)
+
+# --- check: the rule reproduces the release's clean file ----------------------
+clean <- read_csv(CLEAN_PATH, show_col_types = FALSE, guess_max = Inf, progress = FALSE) |>
+  select(pid, wave, date) |>
+  arrange(pid, wave)
+stopifnot(
+  nrow(derived) == nrow(clean),
+  identical(derived$pid, clean$pid),
+  identical(derived$wave, as.integer(clean$wave)),
+  all(abs(as.numeric(derived$date) - as.numeric(clean$date)) < 1)
+)
+stopifnot(all(clean$pid %in% best$pid))
+
+out <- best |>
+  select(pid, ideal_baseline_day) |>
+  arrange(pid)
+stopifnot(nrow(out) == n_distinct(out$pid), !anyNA(out$ideal_baseline_day))
+
+dir.create(dirname(OUT_PATH), showWarnings = FALSE, recursive = TRUE)
+write_csv(out, OUT_PATH)
+message(sprintf(
+  "Wrote %s: %d participants; derived waves reproduce %d clean rows for %d participants.",
+  OUT_PATH, nrow(out), nrow(clean), n_distinct(clean$pid)
+))
+```
+
+# 2. Sample, genres and waves (biweekly analysis)
+
+**Sample.** The analytic sample consists of main-study participants who were qualified at intake, gave at
+least one valid (complete-item) SWEMWBS response in biweekly waves 1 to 6, and have recorded play on
+Nintendo, Xbox or Steam in at least one of the six study waves. `analytic_pids()` is the single definition
+of this rule, and the survey loader applies it, so every later step inherits it.
+
+**Genres.** `game_metadata.csv.gz` of the release is the single source of genre labels (IGDB labels for
+Nintendo and Steam, Xbox store labels mapped onto IGDB). Each game keeps all of its labels (full
+attribution, Deviation D1 of the manuscript), collapsed to the 14 study genres (Deviation D2). A session
+of a multi-genre game therefore counts in full towards each of its genres, genre exposures are not
+mutually exclusive, and the output is in long format (`pid, wave, genre, hours_per_day`).
+
+**Waves and playtime.** Wave *w* covers the 14 days before the scheduled wave-*w* survey day. Total
+playtime per person-wave is computed from the raw sessions before the genre join, so no session is counted
+twice.
+
+## Constants
+
+```{r}
+#| label: biweekly-constants
+# Cap on IGDB genres per game, above the observed maximum of 16, so no label is dropped.
+MAX_GENRES_PER_GAME <- 20L
+WAVE_LENGTH_DAYS <- 14L
+N_WAVES <- 6L
+# Shift by 14 days so that wave W covers the 14 days before its survey day.
+WAVE_SHIFT_DAYS <- 14L
+# Per-participant baseline day, rebuilt in step 1 from the release's raw biweekly file.
+BASELINE_DAYS_PATH <- "data/reference/baseline_days.csv"
+```
+
+## Analytic Sample
+
+```{r}
+#| label: biweekly-analytic-sample
+# Intake cohort label of the pilot, which tested the study procedures for about a
+# week and was not part of the three-month study. qualified_pids() drops this
+# cohort, as Open Play's data-process.qmd does, so that people who only did the
+# pilot are not counted as study participants.
+PILOT_COHORT <- "Platform Pilot"
+
+#' Pids of the pilot cohort, qualified or not.
+pilot_cohort_pids <- function(clean_dir = "data/clean") {
+  read_csv(
+    here(clean_dir, "survey_intake.csv.gz"),
+    show_col_types = FALSE,
+    col_select = c(pid, cohort)
+  ) |>
+    filter(cohort %in% PILOT_COHORT) |>
+    distinct(pid) |>
+    pull(pid)
+}
+
+#' Pids qualified at intake, excluding the pilot cohort.
+qualified_pids <- function(clean_dir = "data/clean") {
+  intake <- read_csv(
+    here(clean_dir, "survey_intake.csv.gz"),
+    show_col_types = FALSE,
+    col_select = c(pid, qualified, cohort)
+  )
+  # Without these checks a missing cohort or a renamed pilot label would go unnoticed.
+  stopifnot(
+    !anyNA(intake$cohort[intake$qualified %in% TRUE]),
+    PILOT_COHORT %in% intake$cohort
+  )
+  intake |>
+    filter(qualified %in% TRUE, cohort != PILOT_COHORT) |>
+    distinct(pid) |>
+    pull(pid)
+}
+
+#' Qualified pids with at least one complete SWEMWBS (all 7 items) in waves 1-N_WAVES.
+survey_eligible_pids <- function(clean_dir = "data/clean") {
+  keep <- qualified_pids(clean_dir)
+  read_csv(here(clean_dir, "survey_biweekly.csv.gz"), show_col_types = FALSE) |>
+    filter(wave >= 1, wave <= N_WAVES, pid %in% keep) |>
+    mutate(wemwbs = rowMeans(across(starts_with("wemwbs_")), na.rm = FALSE)) |>
+    filter(!is.na(wemwbs)) |>
+    distinct(pid) |>
+    pull(pid)
+}
+
+#' Pids with recorded play on Nintendo, Xbox or Steam in at least one study wave
+#' (days -14 to 69 relative to the baseline day). This applies the Stage 1 design's
+#' "only active players with valid gameplay data" to the study period. Without
+#' recorded play, not playing cannot be told apart from play the telemetry missed.
+recorded_play_pids <- function(clean_dir = "data/clean") {
+  baselines <- load_baseline_days() |>
+    transmute(pid, baseline_date = as.Date(ideal_baseline_day))
+  sessions <- load_raw_sessions(clean_dir) |>
+    filter(!is.na(duration), duration > 0)
+  # A pilot-cohort participant with play may have done the whole study, and the
+  # exclusion of the cohort by label (PILOT_COHORT) would then need revisiting.
+  stopifnot(!any(sessions$pid %in% pilot_cohort_pids(clean_dir)))
+  sessions |>
+    inner_join(baselines, by = "pid") |>
+    mutate(wave = assign_wave_vec(date, baseline_date)) |>
+    filter(!is.na(wave)) |>
+    distinct(pid) |>
+    pull(pid)
+}
+
+# analytic_pids() is called by every loader and scans all telemetry, so its result is cached.
+.analytic_pids_cache <- new.env(parent = emptyenv())
+
+#' The analytic sample, used by every biweekly and daily analysis.
+analytic_pids <- function(clean_dir = "data/clean") {
+  key <- normalizePath(here(clean_dir), mustWork = FALSE)
+  if (is.null(.analytic_pids_cache[[key]])) {
+    .analytic_pids_cache[[key]] <- intersect(
+      survey_eligible_pids(clean_dir),
+      recorded_play_pids(clean_dir)
+    )
+  }
+  .analytic_pids_cache[[key]]
+}
+
+#' Baseline days from step 1 (pid, ideal_baseline_day), one row per pid.
+load_baseline_days <- function() {
+  p <- here(BASELINE_DAYS_PATH)
+  if (!file.exists(p)) {
+    stop("Missing ", BASELINE_DAYS_PATH, "; run step 1 of preprocess.qmd")
+  }
+  out <- read_csv(p, col_types = cols(pid = "c", ideal_baseline_day = "D"))
+  stopifnot(nrow(out) == n_distinct(out$pid), !anyNA(out$ideal_baseline_day))
+  out
+}
+```
+
+## Genre Standardization
+
+```{r}
+#| label: biweekly-genre-standardization
+# Study genres as in Deviation D2 and Appendix B of the manuscript. Labels that
+# clean_genre() does not list keep their IGDB name, e.g. Hack and slash,
+# Point-and-click and Visual Novel.
+
+#' Collapse raw IGDB labels to the study genres (NA = excluded).
+clean_genre <- function(genre_raw) {
+  case_when(
+    genre_raw == "Indie" ~ NA_character_,
+    genre_raw %in%
+      c(
+        "Turn-based strategy (TBS)",
+        "Real Time Strategy (RTS)",
+        "Tactical",
+        "MOBA"
+      ) ~ "Strategy",
+    genre_raw == "Card & Board Game" ~ "Puzzle",
+    genre_raw == "Quiz/Trivia" ~ "Puzzle",
+    genre_raw == "Pinball" ~ "Arcade",
+    genre_raw == "Music" ~ "Arcade",
+    TRUE ~ genre_raw
+  )
+}
+
+#' Split a comma-separated IGDB genre string into raw labels, in IGDB order and at
+#' most MAX_GENRES_PER_GAME. Collapsing follows in load_game_metadata_long().
+parse_all_genres <- function(igdb_genres) {
+  if (is.na(igdb_genres) || igdb_genres == "") {
+    return(character(0))
+  }
+
+  all_genres <- str_split(igdb_genres, ",")[[1]] |>
+    str_trim()
+
+  head(all_genres, MAX_GENRES_PER_GAME)
+}
+```
+
+## Xbox Genre Rescue
+
+```{r}
+#| label: biweekly-xbox-genre-rescue
+# Xbox titles are anonymised, so their genres come from Xbox store labels mapped
+# onto IGDB. The release's mapping (label_genres.R in the open-play repository)
+# leaves about two thirds of Xbox playtime without a genre, because it expects
+# "Action + Adventure" where its input reads "Action & adventure". The fields
+# xbox_primary_genre and xbox_subgenre have the expected format and are mapped here.
+
+#' Map an Xbox store label onto IGDB (character(0) if unmapped or excluded).
+#' "Action + Adventure" maps to Adventure only. IGDB tags no Steam or Nintendo game
+#' as Action, so an Xbox-only Action genre would confound genre with platform.
+#' The release's label_genres.R maps it the same way.
+xbox_to_igdb <- function(xbox_genre) {
+  if (is.na(xbox_genre) || nchar(xbox_genre) == 0) {
+    return(character(0))
+  }
+  switch(
+    xbox_genre,
+    "Action + Adventure"               = "Adventure",
+    "Shooter"                          = "Shooter",
+    "Role Playing"                     = "Role-playing (RPG)",
+    "Puzzle + Trivia"                  = "Puzzle",
+    "Sports"                           = "Sport",
+    "Simulation"                       = "Simulator",
+    "Racing + Flying"                  = "Racing",
+    "Multi-Player Online Battle Arena" = "MOBA",
+    "Platformer"                       = "Platform",
+    "Fighting"                         = "Fighting",
+    "Casino"                           = "Card & Board Game",
+    "Strategy"                         = "Strategy",
+    "Classics"                         = "Arcade",
+    "Music"                            = "Music",
+    "Card + Board"                     = "Card & Board Game",
+    # Excluded as too vague to map
+    "Family + Kids"                    = character(0),
+    "Other"                            = character(0),
+    "Educational"                      = character(0),
+    # Any other label is dropped rather than guessed
+    character(0)
+  )
+}
+
+#' Fill empty Xbox `genres` from xbox_primary_genre and xbox_subgenre via xbox_to_igdb().
+populate_xbox_genres <- function(meta) {
+
+  is_xbox <- meta$platform == "Xbox"
+  is_empty <- is.na(meta$genres) | nchar(meta$genres) == 0
+  to_fix <- is_xbox & is_empty
+
+  n_before <- sum(!is.na(meta$genres) & nchar(meta$genres) > 0 & is_xbox)
+  n_to_fix <- sum(to_fix)
+
+  if (n_to_fix == 0) {
+    message("populate_xbox_genres: no Xbox rows need fixing")
+    return(meta)
+  }
+
+  rescued <- character(n_to_fix)
+  fix_idx <- which(to_fix)
+
+  for (k in seq_along(fix_idx)) {
+    i <- fix_idx[k]
+    primary <- meta$xbox_primary_genre[i]
+    subgenre <- meta$xbox_subgenre[i]
+
+    igdb_genres <- unique(c(xbox_to_igdb(primary), xbox_to_igdb(subgenre)))
+    if (length(igdb_genres) == 0) {
+      rescued[k] <- NA_character_
+    } else {
+      rescued[k] <- paste(igdb_genres, collapse = ", ")
+    }
+  }
+
+  meta$genres[fix_idx] <- rescued
+
+  n_rescued <- sum(!is.na(rescued))
+  n_after <- sum(!is.na(meta$genres) & nchar(meta$genres) > 0 & is_xbox)
+  message(sprintf(
+    "populate_xbox_genres: rescued %d / %d Xbox rows (Xbox with genres: %d -> %d)",
+    n_rescued, n_to_fix, n_before, n_after
+  ))
+
+  meta
+}
+```
+
+## Data Loading
+
+```{r}
+#| label: biweekly-data-loading
+#' Game metadata in long format, one row per game, platform and study genre.
+#' n_genres_valid is the number of study genres of the game.
+load_game_metadata_long <- function(clean_dir = "data/clean") {
+  meta <- read_csv(
+    here(clean_dir, "game_metadata.csv.gz"),
+    show_col_types = FALSE
+  )
+
+  meta <- populate_xbox_genres(meta)
+
+  meta |>
+    filter(!is.na(genres) & nchar(genres) > 0) |>
+    select(original_name, platform, genres) |>
+    mutate(genre_list = map(genres, parse_all_genres)) |>
+    filter(map_int(genre_list, length) > 0) |>
+    unnest(genre_list) |>
+    rename(genre_raw = genre_list) |>
+    mutate(genre = clean_genre(genre_raw)) |>
+    # Raw labels that collapse to the same genre (TBS and Tactical to Strategy) give
+    # one row, so the game's sessions are not counted twice for that genre.
+    filter(!is.na(genre)) |>
+    distinct(original_name, platform, genre) |>
+    add_count(original_name, platform, name = "n_genres_valid") |>
+    select(original_name, platform, genre, n_genres_valid)
+}
+
+#' One platform's sessions with common column names (start date, duration in minutes).
+load_platform_sessions <- function(file, platform, date_col,
+                                   duration_col = "duration") {
+  read_csv(here(file), show_col_types = FALSE) |>
+    mutate(
+      platform = platform,
+      date = as.Date(.data[[date_col]]),
+      duration = .data[[duration_col]]
+    ) |>
+    select(pid, platform, title_id, date, duration)
+}
+
+#' All sessions without the genre join, so that total playtime counts each session once.
+load_raw_sessions <- function(clean_dir = "data/clean") {
+  bind_rows(
+    load_platform_sessions(
+      file.path(clean_dir, "xbox.csv.gz"), "Xbox", "session_start"
+    ),
+    load_platform_sessions(
+      file.path(clean_dir, "steam.csv.gz"), "Steam", "approximate_session_start",
+      duration_col = "minutes"
+    ),
+    load_platform_sessions(
+      file.path(clean_dir, "nintendo.csv.gz"), "Nintendo", "session_start"
+    )
+  )
+}
+
+#' Sessions joined to their study genres. A session of a multi-genre game appears
+#' once per genre.
+load_genre_sessions <- function(meta_long, clean_dir = "data/clean") {
+  join_genres <- function(sessions, platform_name) {
+    sessions |>
+      left_join(
+        meta_long |> filter(platform == platform_name),
+        join_by(title_id == original_name, platform),
+        relationship = "many-to-many"
+      ) |>
+      filter(!is.na(genre)) |>
+      select(pid, platform, title_id, date, duration, genre, n_genres_valid)
+  }
+
+  bind_rows(
+    load_platform_sessions(
+      file.path(clean_dir, "xbox.csv.gz"), "Xbox", "session_start"
+    ) |> join_genres("Xbox"),
+    load_platform_sessions(
+      file.path(clean_dir, "steam.csv.gz"), "Steam", "approximate_session_start",
+      duration_col = "minutes"
+    ) |> join_genres("Steam"),
+    load_platform_sessions(
+      file.path(clean_dir, "nintendo.csv.gz"), "Nintendo", "session_start"
+    ) |> join_genres("Nintendo")
+  )
+}
+
+#' Biweekly surveys of `pids` with their baseline days. SWEMWBS is the item mean
+#' (1-5), the scale of the preregistered SESOI of 0.06, not the 7-35 sum.
+#' baseline_days = NULL uses the file's own ideal_baseline_day (releases < v1.2.5).
+load_survey_data <- function(pids = analytic_pids(), clean_dir = "data/clean",
+                             baseline_days = load_baseline_days()) {
+  raw <- read_csv(here(clean_dir, "survey_biweekly.csv.gz"), show_col_types = FALSE) |>
+    filter(pid %in% pids)
+  if (is.null(baseline_days)) {
+    stopifnot("ideal_baseline_day" %in% names(raw))
+    raw <- raw |> select(-any_of("baseline_day"))
+  } else {
+    raw <- raw |>
+      select(-any_of(c("ideal_baseline_day", "baseline_day"))) |>
+      left_join(baseline_days, by = "pid")
+  }
+  out <- raw |>
+    mutate(
+      wemwbs = rowMeans(across(starts_with("wemwbs_")), na.rm = FALSE),
+      baseline_date = as.Date(ideal_baseline_day)
+    ) |>
+    # The clean file has a few wave-7 rows. Playtime is assigned to waves 1-N_WAVES only,
+    # so these rows would enter the models with zero playtime.
+    filter(wave >= 1, wave <= N_WAVES) |>
+    select(
+      pid,
+      wave,
+      date,
+      baseline_date,
+      wemwbs,
+      affective_valence,
+      life_sat,
+      self_reported_biweekly_play
+    )
+  # Every retained participant must have a baseline day (wave assignment).
+  stopifnot(!anyNA(out$baseline_date))
+  out
+}
+```
+
+## Wave Assignment
+
+```{r}
+#| label: biweekly-wave-assignment
+#' Study wave (1 to N_WAVES, or NA) of each session date. SWEMWBS asks about the
+#' past two weeks, so wave W takes the 14 days before its scheduled survey day.
+#' Wave 1 covers days -14 to -1 relative to the baseline (wave-1 survey) day.
+assign_wave_vec <- function(obs_date, baseline_date) {
+  days <- as.integer(obs_date - baseline_date) + WAVE_SHIFT_DAYS
+  wave <- (days %/% WAVE_LENGTH_DAYS) + 1L
+  if_else(
+    is.na(obs_date) | is.na(baseline_date) | days < 0L | wave > N_WAVES,
+    NA_integer_,
+    wave
+  )
+}
+
+add_waves <- function(sessions, survey) {
+  baselines <- survey |> distinct(pid, baseline_date)
+  sessions |>
+    left_join(baselines, join_by(pid)) |>
+    filter(!is.na(baseline_date)) |>
+    mutate(wave = assign_wave_vec(date, baseline_date)) |>
+    filter(!is.na(wave), wave >= 1L, wave <= N_WAVES)
+}
+```
+
+## Aggregation
+
+```{r}
+#| label: biweekly-aggregation
+#' Playtime per pid, wave and genre. A game counts in full towards each of its
+#' genres, so hours_per_day summed over genres can exceed total playtime.
+aggregate_by_genre_wave <- function(genre_sessions_with_waves) {
+  genre_sessions_with_waves |>
+    group_by(pid, wave, genre) |>
+    summarise(
+      total_minutes = sum(duration, na.rm = TRUE),
+      n_sessions = n(),
+      .groups = "drop"
+    ) |>
+    mutate(hours_per_day = total_minutes / 60 / WAVE_LENGTH_DAYS)
+}
+
+#' Total playtime per pid and wave from the raw sessions (each session counted once).
+aggregate_total_playtime <- function(raw_sessions_with_waves) {
+  raw_sessions_with_waves |>
+    group_by(pid, wave) |>
+    summarise(
+      total_minutes = sum(duration, na.rm = TRUE),
+      total_hours_per_day = total_minutes / 60 / WAVE_LENGTH_DAYS,
+      n_sessions = n(),
+      .groups = "drop"
+    )
+}
+```
+
+## Main Preprocessing Pipeline
+
+```{r}
+#| label: biweekly-pipeline
+#' Biweekly pipeline with full genre attribution (Deviation D1). Returns a list of
+#' genre_wave_long, total_playtime, meta_long and survey.
+preprocess_genre_data_multigene <- function() {
+  message("=== Multi-Genre Preprocessing (Deviation from Pre-Registration) ===")
+  message(sprintf("  Max genres per game: %d\n", MAX_GENRES_PER_GAME))
+
+  message("Loading game metadata (long format)...")
+  meta_long <- load_game_metadata_long()
+
+  n_games_total <- meta_long |> distinct(original_name, platform) |> nrow()
+  message(sprintf(
+    "  %d unique game-platform pairs → %d game-genre rows",
+    n_games_total,
+    nrow(meta_long)
+  ))
+
+  genre_dist <- meta_long |>
+    distinct(original_name, platform, n_genres_valid) |>
+    count(n_genres_valid, name = "n_games") |>
+    mutate(pct = round(100 * n_games / n_games_total, 1))
+  message("  Genres per game:")
+  walk(seq_len(nrow(genre_dist)), function(i) {
+    message(sprintf(
+      "    %d genre(s): %d games (%.1f%%)",
+      genre_dist$n_genres_valid[i],
+      genre_dist$n_games[i],
+      genre_dist$pct[i]
+    ))
+  })
+  message(sprintf(
+    "  Genres present: %s\n",
+    paste(sort(unique(meta_long$genre)), collapse = ", ")
+  ))
+
+  message("Loading survey data...")
+  survey <- load_survey_data()
+  message(sprintf(
+    "  %d observations, %d participants\n",
+    nrow(survey),
+    n_distinct(survey$pid)
+  ))
+
+  # Sessions of multi-genre games appear once per genre.
+  message("Loading genre sessions (many-to-many join)...")
+  genre_sessions <- load_genre_sessions(meta_long)
+  message(sprintf(
+    "  %d session-genre rows, %d participants\n",
+    nrow(genre_sessions),
+    n_distinct(genre_sessions$pid)
+  ))
+
+  # Total playtime uses the raw sessions, so each session counts once.
+  message("Loading raw sessions (for total playtime)...")
+  raw_sessions <- load_raw_sessions()
+  message(sprintf(
+    "  %d sessions, %d participants\n",
+    nrow(raw_sessions),
+    n_distinct(raw_sessions$pid)
+  ))
+
+  message("Assigning waves from participant-specific baseline dates...")
+  genre_sessions_w <- add_waves(genre_sessions, survey)
+  raw_sessions_w <- add_waves(raw_sessions, survey)
+  message(sprintf(
+    "  Genre sessions with valid wave: %d",
+    nrow(genre_sessions_w)
+  ))
+  message(sprintf(
+    "  Raw sessions with valid wave:   %d\n",
+    nrow(raw_sessions_w)
+  ))
+
+  message("Aggregating...")
+  genre_wave_long <- aggregate_by_genre_wave(genre_sessions_w)
+  total_playtime <- aggregate_total_playtime(raw_sessions_w)
+  message(sprintf(
+    "  Genre-wave long:  %d rows (%d pid × wave × genre combinations)",
+    nrow(genre_wave_long),
+    nrow(genre_wave_long)
+  ))
+  message(sprintf(
+    "  Total playtime:   %d pid-wave observations\n",
+    nrow(total_playtime)
+  ))
+
+  list(
+    genre_wave_long = genre_wave_long,
+    total_playtime = total_playtime,
+    meta_long = meta_long,
+    survey = survey
+  )
+}
+```
+
+## Run the biweekly pipeline and save
+
+```{r}
+#| label: biweekly-run
+result <- preprocess_genre_data_multigene()
+
+dir.create(here("data/processed"), showWarnings = FALSE, recursive = TRUE)
+
+write_csv(result$genre_wave_long, here("data/processed/genre_wave_long.csv"))
+message(sprintf(
+  "Saved: data/processed/genre_wave_long.csv (%d rows)",
+  nrow(result$genre_wave_long)
+))
+
+write_csv(result$total_playtime, here("data/processed/total_playtime.csv"))
+message(sprintf(
+  "Saved: data/processed/total_playtime.csv (%d rows)",
+  nrow(result$total_playtime)
+))
+
+write_csv(result$meta_long, here("data/processed/game_metadata_long.csv"))
+message(sprintf(
+  "Saved: data/processed/game_metadata_long.csv (%d rows)",
+  nrow(result$meta_long)
+))
+```
+
+# 3. Primary-genre attribution (preregistered rule)
+
+The preregistered tests of H2 attribute each game to its first IGDB genre only. This step rebuilds the
+genre-by-wave file under that rule with the same taxonomy, sample and waves as step 2: "first genre" is
+the first label in the game's IGDB order that survives the collapsing to the 14 study genres, so a game
+whose first raw label is Indie (not a study genre) counts towards its next label. The guards at the end
+check that each session is counted exactly once and that only the split across genres differs from the
+full-attribution file.
+
+```{r}
+#| label: primary-attribution
+OUT_PATH <- "data/processed/genre_wave_long_primary.csv"
+
+# load_game_metadata_long() keeps the IGDB label order within a game, so the
+# first row per game is its first label that survives the collapsing.
+meta_long <- load_game_metadata_long()
+meta_primary <- meta_long |>
+  group_by(original_name, platform) |>
+  slice(1) |>
+  ungroup() |>
+  mutate(n_genres_valid = 1L)
+
+stopifnot(
+  nrow(meta_primary) == nrow(distinct(meta_long, original_name, platform)),
+  setequal(unique(meta_primary$genre), unique(meta_long$genre))
+)
+
+# Check that the primary label is the first raw label after collapsing whenever
+# that label is not excluded.
+meta_raw <- read_csv(here("data/clean/game_metadata.csv.gz"),
+                     show_col_types = FALSE) |>
+  populate_xbox_genres() |>
+  filter(!is.na(genres) & nchar(genres) > 0) |>
+  mutate(first_raw = map_chr(genres, \(g) parse_all_genres(g)[1]),
+         first_clean = clean_genre(first_raw)) |>
+  distinct(original_name, platform, first_raw, first_clean)
+order_check <- meta_primary |>
+  inner_join(meta_raw, by = c("original_name", "platform"),
+             relationship = "one-to-many") |>
+  filter(!is.na(first_clean))
+stopifnot(nrow(order_check) > 0, all(order_check$genre == order_check$first_clean))
+n_first_indie <- meta_raw |>
+  filter(is.na(first_clean)) |>
+  semi_join(meta_primary, by = c("original_name", "platform")) |>
+  distinct(original_name, platform) |>
+  nrow()
+
+message(sprintf("Game-platform pairs with a study genre: %d", nrow(meta_primary)))
+message(sprintf("  of which first raw label excluded (Indie), next label used: %d",
+                n_first_indie))
+message(sprintf("  full-attribution game-genre rows: %d; primary rows: %d",
+                nrow(meta_long), nrow(meta_primary)))
+
+# Step 2 functions, with the primary-genre lookup in place of the full one.
+survey <- load_survey_data()
+genre_sessions <- load_genre_sessions(meta_primary)
+genre_sessions_w <- add_waves(genre_sessions, survey)
+genre_wave_long_primary <- aggregate_by_genre_wave(genre_sessions_w)
+
+# Minutes attributed to games whose first raw label was Indie (informational)
+indie_first_games <- meta_raw |>
+  filter(is.na(first_clean)) |>
+  distinct(original_name, platform)
+min_indie_first <- genre_sessions_w |>
+  semi_join(indie_first_games, by = c("title_id" = "original_name", "platform")) |>
+  pull(duration) |>
+  sum(na.rm = TRUE)
+message(sprintf("  in-study minutes on those games: %.0f of %.0f (%.1f%%)",
+                min_indie_first, sum(genre_sessions_w$duration, na.rm = TRUE),
+                100 * min_indie_first / sum(genre_sessions_w$duration, na.rm = TRUE)))
+
+# Guard 1: same columns as the full-attribution file.
+full <- read_csv(here("data/processed/genre_wave_long.csv"), show_col_types = FALSE)
+stopifnot(identical(names(genre_wave_long_primary), names(full)))
+
+# Guard 2: each session counts once, so the genre exposures of a person-wave sum
+# to at most its total playtime (equal when every played game has a study genre).
+total <- read_csv(here("data/processed/total_playtime.csv"), show_col_types = FALSE)
+pw_check <- genre_wave_long_primary |>
+  group_by(pid, wave) |>
+  summarise(genre_sum = sum(hours_per_day), .groups = "drop") |>
+  left_join(total |> select(pid, wave, total_hours_per_day), by = c("pid", "wave"))
+stopifnot(!anyNA(pw_check$total_hours_per_day),
+          all(pw_check$genre_sum <= pw_check$total_hours_per_day + 1e-9))
+
+# Guard 3: same genres, sample and person-waves with genre-matched play as the
+# full-attribution file. Only the split across genres differs.
+stopifnot(
+  setequal(unique(genre_wave_long_primary$genre), unique(full$genre)),
+  all(genre_wave_long_primary$pid %in% analytic_pids()),
+  nrow(distinct(genre_wave_long_primary, pid, wave)) ==
+    nrow(distinct(full, pid, wave))
+)
+
+# Guard 4: per person-wave, the primary-genre exposures equal the raw-session
+# playtime (no genre join) on games with a study genre. Being independent of the
+# primary join, this catches any session the attribution lost or duplicated.
+games_with_genre <- distinct(meta_long, original_name, platform)
+matched_total <- load_raw_sessions() |>
+  semi_join(games_with_genre, by = c("title_id" = "original_name", "platform")) |>
+  add_waves(survey) |>
+  group_by(pid, wave) |>
+  summarise(h = sum(duration, na.rm = TRUE) / 60 / WAVE_LENGTH_DAYS, .groups = "drop")
+matched_check <- full_join(pw_check |> select(pid, wave, genre_sum), matched_total,
+                           by = c("pid", "wave"))
+stopifnot(!anyNA(matched_check$genre_sum), !anyNA(matched_check$h),
+          isTRUE(all.equal(matched_check$genre_sum, matched_check$h)))
+
+message(sprintf("Person-waves with genre-matched play: %d (full attribution: %d)",
+                nrow(pw_check), nrow(distinct(full, pid, wave))))
+message(sprintf("Rows: primary %d, full attribution %d",
+                nrow(genre_wave_long_primary), nrow(full)))
+message(sprintf("Max genre sum / total ratio: %.4f",
+                max(pw_check$genre_sum / pw_check$total_hours_per_day)))
+
+write_csv(genre_wave_long_primary, here(OUT_PATH))
+message(sprintf("Saved: %s (%d rows, %d participants, %d genres)",
+                OUT_PATH, nrow(genre_wave_long_primary),
+                n_distinct(genre_wave_long_primary$pid),
+                n_distinct(genre_wave_long_primary$genre)))
+```
+
+# 4. Daily diary frame (exploratory daily analysis)
+
+The daily analysis uses the same exposures on each diary response's own day. The analysis window runs
+from 4 a.m. local time of the response's waking day to the completion timestamp, which matches the
+reference frame of the outcome item ("I was satisfied with my life today"); local time comes from each
+participant's reported timezone. A second, 24-hour window before completion is kept only for the
+preregistered check against the self-reported past-24-hour play item. Every session is clipped to the
+window and only the clipped part is counted (for Steam, whose sessions are reconstructed from hourly
+snapshots, the recorded minutes are scaled by the clipped share of the approximate span). Genres use full
+attribution, as in step 2. Two flags distinguish a behavioural no-play day from a day without telemetry
+coverage: `has_telemetry` (participant has any session row) and `covered` (the window overlaps the
+participant's telemetry span). This step computes exposures and marginal descriptives only; it never
+crosses an exposure with a wellbeing outcome.
+
+## Constants
+
+```{r}
+#| label: daily-constants
+WINDOW_HOURS <- 24
+WINDOW_SECONDS <- WINDOW_HOURS * 3600
+N_DIARY_DAYS <- 30L
+N_WAVES <- 6L
+# Tolerance for floating-point comparisons on minute-scale quantities
+EPS_MINUTES <- 1e-6
+
+# The "today" window runs from 4 a.m. local time, the day boundary of the dataset's
+# time-use diary (LOTUD), to the survey completion. A response completed between
+# midnight and 3 a.m. thus belongs to the day that began the previous morning. The
+# 24-hour window serves only the played24hr positive control.
+DAY_START_SECONDS <- 4L * 3600L
+
+OUT_DIR <- here("data/processed/daily")
+```
+
+## Helpers
+
+```{r}
+#| label: daily-helpers
+#' Genre label to column name, with the slug rule of the manuscript's
+#' genre_to_col() and the prefix gh_ ("genre hours").
+genre_to_gh_col <- function(g) {
+  col <- gsub("[^a-z0-9]+", "_", tolower(g))
+  col <- gsub("^_+|_+$", "", col)
+  paste0("gh_", col)
+}
+
+#' Format a numeric vector for the marginals report.
+fmt <- function(x, digits = 3) {
+  formatC(x, format = "f", digits = digits)
+}
+```
+
+## Data Loading
+
+```{r}
+#| label: daily-data-loading
+#' Load the daily diary for the analytic sample. `wave` in survey_daily.csv.gz is
+#' the diary day (1-30), not a biweekly wave, and is renamed `day`. `date` is the
+#' completion time (UTC). Rows with a missing outcome are kept for the compliance
+#' and exposure marginals (the models drop them).
+load_daily_survey <- function() {
+  raw <- read_csv(here("data/clean/survey_daily.csv.gz"), show_col_types = FALSE)
+
+  pids_analytic <- analytic_pids()
+  n_raw_rows <- nrow(raw)
+  n_raw_pids <- n_distinct(raw$pid)
+  raw <- raw |> filter(pid %in% pids_analytic)
+  message(sprintf(
+    "  Sample rule: kept %d of %d diary rows (%d of %d participants) from analytic_pids()",
+    nrow(raw), n_raw_rows, n_distinct(raw$pid), n_raw_pids
+  ))
+  stopifnot("no diary rows left after the sample rule" = nrow(raw) > 0)
+
+  # The release already removes failed attention checks (Open Play data paper),
+  # so this filter only acts if any remain.
+  n_att_failed <- 0L
+  if ("bpnsfs_failed_att_check" %in% names(raw)) {
+    n_att_failed <- sum(raw$bpnsfs_failed_att_check %in% TRUE)
+    if (n_att_failed > 0L) {
+      message(sprintf(
+        "  Attention check: removing %d row(s) with bpnsfs_failed_att_check == TRUE",
+        n_att_failed
+      ))
+      raw <- raw |> filter(!(bpnsfs_failed_att_check %in% TRUE))
+    } else {
+      message("  Attention check: 0 rows with bpnsfs_failed_att_check == TRUE (nothing removed)")
+    }
+  }
+
+  diary <- raw |>
+    transmute(
+      pid,
+      day = as.integer(wave),
+      completion = date,
+      life_sat,
+      affective_valence,
+      played24hr
+    ) |>
+    filter(!is.na(completion), !is.na(day))
+
+  list(diary = diary, n_att_failed = n_att_failed)
+}
+
+#' Reported UTC offsets. The intake's `local_timezone` is a standard-time offset
+#' ("GMT-0500"), and DST is added by date and country (in_dst()), as in the Open
+#' Play data paper. UK participants without a report get GMT. Participants with
+#' over 20% of responses outside the survey's opening hours (2 p.m. to 3 a.m.) at
+#' that offset are flagged tz_unreliable (excluded from the analysed sample).
+load_reported_offsets <- function(diary) {
+  intake <- read_csv(here("data/clean/survey_intake.csv.gz"),
+                     show_col_types = FALSE) |>
+    transmute(pid, country,
+      rep_off = case_when(
+        is.na(local_timezone) ~ NA_real_,
+        str_detect(local_timezone, "GMT[+-]") ~ {
+          sgn <- ifelse(str_detect(local_timezone, "GMT-"), -1, 1)
+          hrs <- as.numeric(substr(str_extract(local_timezone, "\\d{4}"), 1, 2))
+          sgn * hrs
+        },
+        TRUE ~ NA_real_
+      ),
+      rep_off = if_else(is.na(rep_off) & country == "UK", 0, rep_off)
+    )
+
+  diary |>
+    distinct(pid) |>
+    left_join(intake, join_by(pid)) |>
+    mutate(tz_missing = is.na(rep_off)) |>
+    left_join(
+      diary |>
+        left_join(intake, join_by(pid)) |>
+        filter(!is.na(rep_off)) |>
+        mutate(
+          off = rep_off + in_dst(completion, country),
+          local_frac = (as.numeric(completion) %% 86400 / 3600 + off) %% 24,
+          viol = !(local_frac >= 14 | local_frac < 3)
+        ) |>
+        group_by(pid) |>
+        summarise(n_viol = sum(viol), n_resp = n(), .groups = "drop"),
+      join_by(pid)
+    ) |>
+    mutate(tz_unreliable = !tz_missing & (n_viol / n_resp > 0.2))
+}
+
+#' DST indicator by date and country (US and UK rules, 2024-2025).
+in_dst <- function(t, country) {
+  d <- as.Date(t)
+  us <- (d >= as.Date("2024-03-10") & d < as.Date("2024-11-03")) |
+        (d >= as.Date("2025-03-09") & d < as.Date("2025-11-02"))
+  uk <- (d >= as.Date("2024-03-31") & d < as.Date("2024-10-27")) |
+        (d >= as.Date("2025-03-30") & d < as.Date("2025-10-26"))
+  ifelse(country %in% "UK", uk, us)
+}
+
+#' Add the "today" window (4 a.m. local time to completion) and the 24-hour
+#' control window (played24hr only). The 4 a.m. anchor comes from shifting to
+#' local time, flooring to the most recent 4 a.m. and shifting back to UTC.
+add_windows <- function(diary, offsets) {
+  diary |>
+    left_join(offsets |> select(pid, rep_off, country, tz_missing,
+                                tz_unreliable), join_by(pid)) |>
+    filter(!tz_missing) |>
+    mutate(
+      utc_offset = rep_off + in_dst(completion, country),
+      local_epoch = as.numeric(completion) + utc_offset * 3600,
+      day_anchor_local =
+        floor((local_epoch - DAY_START_SECONDS) / 86400) * 86400 +
+        DAY_START_SECONDS,
+      win_start = as.POSIXct(day_anchor_local - utc_offset * 3600,
+                             origin = "1970-01-01", tz = "UTC"),
+      win_end = completion,
+      window_hours = as.numeric(difftime(win_end, win_start, units = "hours")),
+      win24_start = completion - WINDOW_SECONDS,
+      win24_end = completion
+    ) |>
+    select(-local_epoch, -day_anchor_local)
+}
+
+#' Nintendo, Xbox and Steam sessions with common column names. `minutes` is the
+#' platform's own duration and `span_minutes` the wall-clock span of the session,
+#' which only the Steam scaling rule uses.
+load_daily_sessions <- function(keep_pids) {
+  read_platform <- function(file, platform, start_col, end_col, minutes_col) {
+    d <- read_csv(here(file), show_col_types = FALSE)
+    d |>
+      filter(pid %in% keep_pids) |>
+      transmute(
+        pid,
+        platform = platform,
+        title_id,
+        session_start = .data[[start_col]],
+        session_end = .data[[end_col]],
+        minutes = .data[[minutes_col]]
+      ) |>
+      filter(!is.na(session_start), !is.na(session_end), !is.na(minutes)) |>
+      mutate(
+        span_minutes = as.numeric(difftime(session_end, session_start, units = "mins")),
+        # Xbox sessions that start at exactly 00:00:00 UTC have a date but no time
+        # of day (they are not midnight splits). Their minutes are spread evenly
+        # over that UTC day (span 1440 min, clipped like Steam sessions), and
+        # `floored` marks them for the sensitivity refit that leaves them out.
+        floored = platform == "Xbox" &
+          format(session_start, "%H:%M:%S") == "00:00:00",
+        session_end = if_else(floored, session_start + 86400, session_end),
+        span_minutes = if_else(floored, 1440, span_minutes)
+      )
+  }
+
+  bind_rows(
+    read_platform(
+      "data/clean/nintendo.csv.gz", "Nintendo",
+      "session_start", "session_end", "duration"
+    ),
+    read_platform(
+      "data/clean/xbox.csv.gz", "Xbox",
+      "session_start", "session_end", "duration"
+    ),
+    read_platform(
+      "data/clean/steam.csv.gz", "Steam",
+      "approximate_session_start", "approximate_session_end", "minutes"
+    )
+  )
+}
+
+#' Load the genre lookup written in step 2.
+load_meta_long <- function() {
+  path <- here("data/processed/game_metadata_long.csv")
+  if (!file.exists(path)) {
+    stop(
+      "Missing data/processed/game_metadata_long.csv. ",
+      "Run step 2 of preprocess.qmd first."
+    )
+  }
+  read_csv(path, show_col_types = FALSE)
+}
+
+#' Biweekly SWEMWBS as the 1-5 item mean, computed as in load_survey_data().
+load_biweekly_wemwbs <- function() {
+  read_csv(here("data/clean/survey_biweekly.csv.gz"), show_col_types = FALSE) |>
+    filter(pid %in% analytic_pids()) |>
+    mutate(wemwbs = rowMeans(across(starts_with("wemwbs_")), na.rm = FALSE)) |>
+    filter(wave >= 1, wave <= N_WAVES) |>
+    select(pid, wave, wemwbs)
+}
+```
+
+## Telemetry Coverage Flags
+
+```{r}
+#| label: daily-telemetry-coverage-flags
+# A zero playtime can come from a participant without a linked console or PC
+# account, from a window outside the period their telemetry covers, or from a day
+# without play. The flags below tell these apart.
+
+#' Telemetry span per participant (first session start to last session end),
+#' pooled over Nintendo, Xbox and Steam.
+compute_telemetry_span <- function(sessions) {
+  sessions |>
+    group_by(pid) |>
+    summarise(
+      t_first = min(session_start),
+      t_last = max(session_end),
+      .groups = "drop"
+    ) |>
+    mutate(has_telemetry = TRUE)
+}
+
+#' Coverage flag per response, TRUE when the window (win_start to win_end)
+#' overlaps the participant's telemetry span and FALSE without telemetry.
+#' flag_name is "covered" for the today window and "covered24" for the 24-hour one.
+build_coverage_flags <- function(diary, span, flag_name = "covered") {
+  out <- diary |>
+    select(pid, day, win_start, win_end) |>
+    left_join(span, join_by(pid)) |>
+    mutate(
+      has_telemetry = replace_na(has_telemetry, FALSE),
+      flag = has_telemetry &
+        !is.na(t_first) & !is.na(t_last) &
+        win_end >= t_first & win_start <= t_last
+    ) |>
+    select(pid, day, has_telemetry, flag)
+  names(out)[names(out) == "flag"] <- flag_name
+  out
+}
+```
+
+## Interval Clipping
+
+```{r}
+#| label: daily-interval-clipping
+#' Clip every session to every diary window it overlaps. foverlaps() joins the
+#' intervals without building a per-participant cartesian product.
+clip_sessions_to_windows <- function(sessions, diary) {
+  win_dt <- as.data.table(diary)[, .(pid, day, win_start, win_end)]
+  setkey(win_dt, pid, win_start, win_end)
+
+  ses_dt <- as.data.table(sessions)
+
+  hits <- foverlaps(
+    ses_dt,
+    win_dt,
+    by.x = c("pid", "session_start", "session_end"),
+    type = "any",
+    nomatch = NULL
+  )
+
+  hits[, overlap_minutes := pmax(
+    0,
+    as.numeric(difftime(
+      pmin(session_end, win_end),
+      pmax(session_start, win_start),
+      units = "mins"
+    ))
+  )]
+
+  # Nintendo and Xbox count the overlapping wall-clock minutes. Steam and date-only
+  # Xbox sessions scale `minutes` by the overlapping share of the span, and a zero
+  # or missing span counts `minutes` in full if the session starts in the window.
+  hits[, clipped_minutes := fifelse(
+    platform != "Steam" & !floored,
+    overlap_minutes,
+    fifelse(
+      is.na(span_minutes) | span_minutes <= 0,
+      fifelse(
+        !is.na(session_start) & session_start >= win_start & session_start <= win_end,
+        minutes,
+        0
+      ),
+      minutes * (overlap_minutes / span_minutes)
+    )
+  )]
+
+  hits <- hits[clipped_minutes > EPS_MINUTES]
+
+  as_tibble(hits) |>
+    select(
+      pid, day, platform, title_id, floored,
+      session_start, session_end, win_start, win_end,
+      minutes, span_minutes, overlap_minutes, clipped_minutes
+    )
+}
+```
+
+## Habitual Full-Day Exposure
+
+```{r}
+#| label: daily-habitual-exposure
+#' Habitual play in hours per full day, for the between-person terms of the daily
+#' models. Sums the minutes of all sessions (date-only Xbox ones included) that
+#' start within the overlap of the diary period and the telemetry span, and
+#' divides by the days in that overlap. Also per genre, with full attribution.
+compute_habitual <- function(sessions, diary, span, meta_long, all_genres) {
+  rng <- diary |>
+    group_by(pid) |>
+    summarise(d_first = min(win_start), d_last = max(win_end),
+              .groups = "drop") |>
+    inner_join(span |> filter(has_telemetry), join_by(pid)) |>
+    mutate(
+      lo = pmax(d_first, t_first),
+      hi = pmin(d_last, t_last),
+      n_days = pmax(1, as.numeric(difftime(hi, lo, units = "days")))
+    ) |>
+    filter(hi > lo) |>
+    select(pid, lo, hi, n_days)
+
+  in_rng <- sessions |>
+    inner_join(rng, join_by(pid)) |>
+    filter(session_start >= lo, session_start <= hi)
+
+  total <- in_rng |>
+    group_by(pid) |>
+    summarise(hab_min = sum(minutes), .groups = "drop") |>
+    right_join(rng |> select(pid, n_days), join_by(pid)) |>
+    mutate(habitual_daily_hours = replace_na(hab_min, 0) / 60 / n_days) |>
+    select(pid, habitual_daily_hours)
+
+  gh_cols <- genre_to_gh_col(all_genres)
+  genre <- in_rng |>
+    inner_join(meta_long |> select(original_name, platform, genre),
+               join_by(title_id == original_name, platform),
+               relationship = "many-to-many") |>
+    filter(!is.na(genre)) |>
+    group_by(pid, genre) |>
+    summarise(g_min = sum(minutes), .groups = "drop") |>
+    inner_join(rng |> select(pid, n_days), join_by(pid)) |>
+    mutate(col = paste0("habitual_", genre_to_gh_col(genre)),
+           g_hours = g_min / 60 / n_days) |>
+    select(pid, col, g_hours) |>
+    pivot_wider(names_from = col, values_from = g_hours, values_fill = 0)
+  for (cl in paste0("habitual_", gh_cols)) {
+    if (!cl %in% names(genre)) genre[[cl]] <- 0
+  }
+  genre <- rng |> select(pid) |>
+    left_join(genre, join_by(pid)) |>
+    mutate(across(starts_with("habitual_gh_"), ~ replace_na(.x, 0)))
+
+  list(total = total, genre = genre |> select(pid, sort(paste0("habitual_", gh_cols))))
+}
+```
+
+## Aggregation
+
+```{r}
+#| label: daily-aggregation
+#' Total clipped playtime (hours) per diary response over the three platforms.
+#' No genre join, so no session counts twice.
+aggregate_total <- function(clipped, out_col) {
+  out <- clipped |>
+    group_by(pid, day) |>
+    summarise(
+      total_hours = sum(clipped_minutes, na.rm = TRUE) / 60,
+      .groups = "drop"
+    )
+  names(out)[names(out) == "total_hours"] <- out_col
+  out
+}
+
+#' Clipped playtime (hours) per diary response and genre. A game's minutes count
+#' in full towards each of its genres, as in aggregate_by_genre_wave().
+aggregate_genre <- function(clipped, meta_long) {
+  clipped |>
+    select(pid, day, platform, title_id, clipped_minutes) |>
+    inner_join(
+      meta_long |> select(original_name, platform, genre),
+      join_by(title_id == original_name, platform),
+      relationship = "many-to-many"
+    ) |>
+    filter(!is.na(genre)) |>
+    group_by(pid, day, genre) |>
+    summarise(hours = sum(clipped_minutes, na.rm = TRUE) / 60, .groups = "drop") |>
+    filter(hours > 0)
+}
+
+#' Widen genre hours onto the diary frame, filling unplayed genres with 0.
+build_model_frame <- function(diary_analysis, genre_day_long, all_genres) {
+  gh_cols <- genre_to_gh_col(all_genres)
+
+  wide <- genre_day_long |>
+    mutate(col = genre_to_gh_col(genre)) |>
+    select(pid, day, col, hours) |>
+    pivot_wider(names_from = col, values_from = hours, values_fill = 0)
+
+  out <- diary_analysis |>
+    left_join(wide, join_by(pid, day))
+
+  # Add genres absent from the long file, and use 0 rather than NA for no play.
+  for (cl in gh_cols) {
+    if (!cl %in% names(out)) out[[cl]] <- 0
+    out[[cl]] <- replace_na(out[[cl]], 0)
+  }
+
+  out |> select(all_of(names(diary_analysis)), all_of(sort(gh_cols)))
+}
+```
+
+## Marginals Report
+
+```{r}
+#| label: daily-marginals-report
+# Marginal distributions only. For prespecification integrity, no exposure is
+# crossed with a wellbeing outcome in this report.
+
+#' Within- and between-person SD and ICC of one outcome. The within-person SD
+#' uses participants with at least two observations.
+decompose_variance <- function(d, id_col, value_col, label) {
+  x <- d |>
+    transmute(pid = .data[[id_col]], value = .data[[value_col]]) |>
+    filter(!is.na(value))
+
+  person_means <- x |>
+    group_by(pid) |>
+    summarise(m = mean(value), n_obs = n(), .groups = "drop")
+
+  within_vals <- x |>
+    group_by(pid) |>
+    filter(n() >= 2) |>
+    mutate(dev = value - mean(value)) |>
+    ungroup()
+
+  sd_within <- sd(within_vals$dev)
+  sd_between <- sd(person_means$m)
+
+  tibble(
+    outcome = label,
+    n_obs = nrow(x),
+    n_pids = nrow(person_means),
+    n_pids_ge2 = sum(person_means$n_obs >= 2),
+    grand_mean = mean(x$value),
+    sd_total = sd(x$value),
+    sd_within = sd_within,
+    sd_between = sd_between,
+    icc = sd_between^2 / (sd_between^2 + sd_within^2)
+  )
+}
+
+#' Phi coefficient of a 2x2 table whose rows and columns share the level order.
+#' NA if any margin is zero.
+phi_coefficient <- function(tab) {
+  # as.numeric guards against integer overflow in the margin products
+  n11 <- as.numeric(tab[1, 1]); n12 <- as.numeric(tab[1, 2])
+  n21 <- as.numeric(tab[2, 1]); n22 <- as.numeric(tab[2, 2])
+  denom <- sqrt((n11 + n12) * (n21 + n22) * (n11 + n21) * (n12 + n22))
+  if (!is.finite(denom) || denom == 0) return(NA_real_)
+  (n11 * n22 - n12 * n21) / denom
+}
+
+#' Build the full marginals report as a character vector of lines.
+build_marginals_report <- function(diary_analysis, genre_day_long, clipped,
+                                   wemwbs_df, all_genres, n_att_failed) {
+  L <- character(0)
+  add <- function(...) L <<- c(L, sprintf(...))
+  blank <- function() L <<- c(L, "")
+
+  add("=============================================================================")
+  add("DAILY DIARY MARGINALS REPORT")
+  add("Generated: %s", format(Sys.time(), tz = "UTC", usetz = TRUE))
+  add("Source: preprocess.qmd, step 4")
+  add("Marginal distributions only. No exposure x outcome crossing.")
+  add("=============================================================================")
+  blank()
+  add("Attention check (bpnsfs_failed_att_check == TRUE) rows removed: %d", n_att_failed)
+  blank()
+
+  add("-----------------------------------------------------------------------------")
+  add("(a) OUTCOME VARIANCE DECOMPOSITION")
+  add("-----------------------------------------------------------------------------")
+  add("within-person SD = SD of person-demeaned values (pids with >=2 obs)")
+  add("between-person SD = SD of person means (pids with >=1 obs)")
+  add("ICC = sd_between^2 / (sd_between^2 + sd_within^2)")
+  blank()
+
+  vd <- bind_rows(
+    decompose_variance(diary_analysis, "pid", "life_sat", "life_sat (daily, 0-100)"),
+    decompose_variance(diary_analysis, "pid", "affective_valence",
+                       "affective_valence (daily, 0-100)"),
+    decompose_variance(wemwbs_df, "pid", "wemwbs", "SWEMWBS (biweekly, 1-5)")
+  )
+
+  add("%-32s %8s %7s %9s %10s %10s %10s %10s %8s",
+      "outcome", "n_obs", "n_pids", "n_pid>=2", "grand_mean",
+      "sd_total", "sd_within", "sd_between", "ICC")
+  for (i in seq_len(nrow(vd))) {
+    add("%-32s %8d %7d %9d %10s %10s %10s %10s %8s",
+        vd$outcome[i], vd$n_obs[i], vd$n_pids[i], vd$n_pids_ge2[i],
+        fmt(vd$grand_mean[i]), fmt(vd$sd_total[i]), fmt(vd$sd_within[i]),
+        fmt(vd$sd_between[i]), fmt(vd$icc[i]))
+  }
+  blank()
+
+  add("-----------------------------------------------------------------------------")
+  add("(b) EXPOSURE MARGINALS")
+  add("-----------------------------------------------------------------------------")
+  n_resp <- nrow(diary_analysis)
+  wh <- diary_analysis$window_hours
+  add("Analysis window = same day (4 a.m. local of the waking day to completion).")
+  add("Window length (h): min %s | median %s | p90 %s | max %s",
+      fmt(min(wh), 2), fmt(median(wh), 2), fmt(quantile(wh, 0.9), 2),
+      fmt(max(wh), 2))
+  off_tab <- diary_analysis |> distinct(pid, utc_offset) |> count(utc_offset)
+  add("Inferred UTC offsets (participants): %s",
+      paste(sprintf("UTC%+d: %d", off_tab$utc_offset, off_tab$n), collapse = " | "))
+  blank()
+  n_zero <- sum(diary_analysis$total_hours_today == 0)
+  add("Diary responses: %d", n_resp)
+  add("Responses with total_hours_today == 0: %d (%s%%)",
+      n_zero, fmt(100 * n_zero / n_resp, 2))
+  blank()
+  th <- diary_analysis$total_hours_today
+  add("total_hours_today over ALL responses:")
+  add("  mean %s | median %s | p90 %s | p99 %s | max %s",
+      fmt(mean(th)), fmt(median(th)), fmt(quantile(th, 0.90)),
+      fmt(quantile(th, 0.99)), fmt(max(th)))
+  thp <- th[th > 0]
+  add("total_hours_today over responses with play > 0 (n = %d):", length(thp))
+  add("  mean %s | median %s | p90 %s | p99 %s | max %s",
+      fmt(mean(thp)), fmt(median(thp)), fmt(quantile(thp, 0.90)),
+      fmt(quantile(thp, 0.99)), fmt(max(thp)))
+  blank()
+
+  add("Per-genre person-day marginals (denominator = %d diary responses),", n_resp)
+  add("ranked by total hours across all responses:")
+  blank()
+  genre_marg <- genre_day_long |>
+    group_by(genre) |>
+    summarise(
+      n_pos = n(),
+      total_hours = sum(hours),
+      median_pos = median(hours),
+      p90_pos = quantile(hours, 0.90),
+      .groups = "drop"
+    ) |>
+    right_join(tibble(genre = all_genres), join_by(genre)) |>
+    mutate(
+      n_pos = replace_na(n_pos, 0L),
+      total_hours = replace_na(total_hours, 0),
+      pct_pos = 100 * n_pos / n_resp
+    ) |>
+    arrange(desc(total_hours))
+
+  add("%-30s %8s %8s %12s %12s %12s",
+      "genre", "n_pos", "pct_pos", "total_hours", "median_pos", "p90_pos")
+  for (i in seq_len(nrow(genre_marg))) {
+    add("%-30s %8d %8s %12s %12s %12s",
+        genre_marg$genre[i], genre_marg$n_pos[i], fmt(genre_marg$pct_pos[i], 2),
+        fmt(genre_marg$total_hours[i], 1),
+        ifelse(genre_marg$n_pos[i] > 0, fmt(genre_marg$median_pos[i]), "NA"),
+        ifelse(genre_marg$n_pos[i] > 0, fmt(genre_marg$p90_pos[i]), "NA"))
+  }
+  blank()
+
+  add("-----------------------------------------------------------------------------")
+  add("(c) COMPLIANCE")
+  add("-----------------------------------------------------------------------------")
+  per_day <- diary_analysis |> count(day, name = "n_responses") |> arrange(day)
+  add("Responses per diary day index (1-%d):", N_DIARY_DAYS)
+  add("%6s %12s", "day", "n_responses")
+  for (i in seq_len(nrow(per_day))) {
+    add("%6d %12d", per_day$day[i], per_day$n_responses[i])
+  }
+  blank()
+  per_pid <- diary_analysis |> count(pid, name = "n_days")
+  q <- quantile(per_pid$n_days, c(0, 0.25, 0.5, 0.75, 1))
+  add("Days per participant (n = %d participants):", nrow(per_pid))
+  add("  min %s | Q1 %s | median %s | Q3 %s | max %s | mean %s",
+      fmt(q[1], 0), fmt(q[2], 1), fmt(q[3], 1), fmt(q[4], 1), fmt(q[5], 0),
+      fmt(mean(per_pid$n_days), 2))
+  add("  participants with >= 15 days: %d (%s%%)",
+      sum(per_pid$n_days >= 15),
+      fmt(100 * sum(per_pid$n_days >= 15) / nrow(per_pid), 2))
+  blank()
+
+  add("-----------------------------------------------------------------------------")
+  add("(d) SELF-REPORTED played24hr vs TELEMETRY")
+  add("-----------------------------------------------------------------------------")
+  add("Positive-control input. No wellbeing outcome involved.")
+  blank()
+
+  crosstab_block <- function(threshold_min, label) {
+    d <- diary_analysis |>
+      filter(played24hr %in% c("Yes", "No")) |>
+      mutate(
+        self = factor(played24hr, levels = c("Yes", "No")),
+        tele = factor(
+          if_else(total_hours_24h * 60 >= threshold_min, "Yes", "No"),
+          levels = c("Yes", "No")
+        )
+      )
+    tab <- table(self = d$self, tele = d$tele)
+    agree <- (tab[1, 1] + tab[2, 2]) / sum(tab)
+    ph <- phi_coefficient(tab)
+
+    add("%s (n = %d responses with played24hr in {Yes, No}):", label, sum(tab))
+    add("%12s %10s %10s %10s", "", "tele=Yes", "tele=No", "row total")
+    add("%12s %10d %10d %10d", "self=Yes", tab[1, 1], tab[1, 2], sum(tab[1, ]))
+    add("%12s %10d %10d %10d", "self=No", tab[2, 1], tab[2, 2], sum(tab[2, ]))
+    add("%12s %10d %10d %10d", "col total", sum(tab[, 1]), sum(tab[, 2]), sum(tab))
+    add("  percent agreement: %s%%", fmt(100 * agree, 2))
+    add("  phi coefficient:   %s", fmt(ph, 4))
+    blank()
+  }
+
+  n_na_self <- sum(is.na(diary_analysis$played24hr))
+  add("Responses with played24hr NA (excluded from both crosstabs): %d", n_na_self)
+  blank()
+  crosstab_block(0 + EPS_MINUTES, "Telemetry threshold: any play (> 0 min)")
+  crosstab_block(5, "Telemetry threshold: >= 5 minutes")
+
+  add("-----------------------------------------------------------------------------")
+  add("(e) SANITY SPOT-CHECK: CLIPPING ARITHMETIC")
+  add("-----------------------------------------------------------------------------")
+  add("Two diary responses with play. For each, every session overlapping the")
+  add("window is listed with its raw and clipped minutes so the arithmetic can")
+  add("be checked by eye. Spot-check 1 exercises the Nintendo/Xbox interval rule")
+  add("(clip_min = intersected wall-clock minutes); spot-check 2 exercises the")
+  add("Steam rule (clip_min = raw_min * intersected_share_of_span). In both, at")
+  add("least one session is truncated by the window boundary.")
+  blank()
+
+  # First (pid, day) in sort order that meets the criteria, which include a session
+  # cut by the window boundary so that the clipping arithmetic is exercised.
+  pick_first <- function(platforms, n_min, n_max) {
+    cand <- clipped |>
+      group_by(pid, day) |>
+      filter(
+        all(platform %in% platforms),
+        any(session_start < win_start | session_end > win_end),
+        n() >= n_min, n() <= n_max
+      ) |>
+      ungroup() |>
+      distinct(pid, day) |>
+      arrange(pid, day)
+    cand |> slice(1)
+  }
+
+  picks <- bind_rows(
+    pick_first(c("Nintendo", "Xbox"), 2, 6),
+    pick_first("Steam", 2, 6)
+  ) |> distinct()
+
+  for (i in seq_len(nrow(picks))) {
+    p <- picks$pid[i]
+    dd <- picks$day[i]
+    rows <- clipped |>
+      filter(pid == p, day == dd) |>
+      arrange(session_start)
+    tot <- diary_analysis |> filter(pid == p, day == dd)
+
+    add("Spot-check %d: pid = %s, day = %d", i, p, dd)
+    add("  window: [%s, %s]  (UTC)",
+        format(rows$win_start[1], "%Y-%m-%d %H:%M:%S"),
+        format(rows$win_end[1], "%Y-%m-%d %H:%M:%S"))
+    add("%-10s %-28s %-21s %-21s %9s %9s %9s",
+        "platform", "title_id", "session_start", "session_end",
+        "raw_min", "span_min", "clip_min")
+    for (j in seq_len(nrow(rows))) {
+      add("%-10s %-28s %-21s %-21s %9s %9s %9s",
+          rows$platform[j],
+          substr(rows$title_id[j], 1, 28),
+          format(rows$session_start[j], "%Y-%m-%d %H:%M:%S"),
+          format(rows$session_end[j], "%Y-%m-%d %H:%M:%S"),
+          fmt(rows$minutes[j], 2), fmt(rows$span_minutes[j], 2),
+          fmt(rows$clipped_minutes[j], 2))
+    }
+    add("  sum(clip_min) = %s min = %s h ; diary_analysis total_hours_today = %s h",
+        fmt(sum(rows$clipped_minutes), 2),
+        fmt(sum(rows$clipped_minutes) / 60, 4),
+        fmt(tot$total_hours_today[1], 4))
+    gg <- genre_day_long |> filter(pid == p, day == dd) |> arrange(desc(hours))
+    if (nrow(gg) > 0) {
+      add("  genre hours (full attribution, not mutually exclusive):")
+      for (j in seq_len(nrow(gg))) {
+        add("    %-30s %s", gg$genre[j], fmt(gg$hours[j], 4))
+      }
+    } else {
+      add("  genre hours: none (no title matched the genre lookup)")
+    }
+    blank()
+  }
+
+  add("=============================================================================")
+  add("END OF REPORT")
+  add("=============================================================================")
+
+  L
+}
+```
+
+## Main Pipeline
+
+```{r}
+#| label: daily-main-pipeline
+daily_aggregate <- function() {
+  message("=== Daily Diary Aggregation (same-day exposure windows) ===")
+
+  message("Loading daily diary survey...")
+  ds <- load_daily_survey()
+  diary <- ds$diary
+  message(sprintf(
+    "  %d diary responses, %d participants, day index range %d-%d",
+    nrow(diary), n_distinct(diary$pid), min(diary$day), max(diary$day)
+  ))
+  message(sprintf(
+    "  completion timestamps: %s to %s (tz: %s)",
+    format(min(diary$completion)), format(max(diary$completion)),
+    attr(diary$completion, "tzone")
+  ))
+  message(sprintf(
+    "  missing outcomes retained: life_sat %d NA, affective_valence %d NA\n",
+    sum(is.na(diary$life_sat)), sum(is.na(diary$affective_valence))
+  ))
+
+  message("Loading reported timezones (intake local_timezone, DST-adjusted)...")
+  offsets <- load_reported_offsets(diary)
+  off_tab <- offsets |> filter(!tz_missing) |> count(rep_off) |> arrange(rep_off)
+  for (i in seq_len(nrow(off_tab))) {
+    message(sprintf("  standard UTC%+d: %5d participants",
+                    off_tab$rep_off[i], off_tab$n[i]))
+  }
+  message(sprintf(
+    "  tz_missing (no reported timezone, excluded): %d participants",
+    sum(offsets$tz_missing)
+  ))
+  message(sprintf(
+    "  tz_unreliable (>20%% availability violations): %d participants; overall violation share %.2f%%\n",
+    sum(offsets$tz_unreliable, na.rm = TRUE),
+    100 * sum(offsets$n_viol, na.rm = TRUE) / sum(offsets$n_resp, na.rm = TRUE)
+  ))
+  viol_share <- sum(offsets$n_viol, na.rm = TRUE) / sum(offsets$n_resp, na.rm = TRUE)
+  # Expected share of availability violations. It depends on the sample as well
+  # as on the timezone conversion, so the band holds for the analytic sample.
+  stopifnot("availability violations outside expected band (3-5%)" =
+              viol_share > 0.03 & viol_share < 0.05)
+
+  diary <- add_windows(diary, offsets)
+  stopifnot(
+    "window_hours out of range" =
+      all(diary$window_hours > 0 & diary$window_hours <= 24 + 1e-9),
+    "windows have NA" = !any(is.na(diary$win_start))
+  )
+  message(sprintf(
+    "  today-window length (hours): min %.2f | median %.2f | p90 %.2f | max %.2f\n",
+    min(diary$window_hours), median(diary$window_hours),
+    quantile(diary$window_hours, 0.9), max(diary$window_hours)
+  ))
+
+  message("Loading telemetry for diary participants...")
+  sessions <- load_daily_sessions(unique(diary$pid))
+  plat_counts <- sessions |> count(platform)
+  for (i in seq_len(nrow(plat_counts))) {
+    message(sprintf("  %-9s %8d sessions", plat_counts$platform[i], plat_counts$n[i]))
+  }
+  message(sprintf(
+    "  %d sessions total, %d participants with any telemetry\n",
+    nrow(sessions), n_distinct(sessions$pid)
+  ))
+
+  message("Clipping sessions to same-day diary windows (interval join)...")
+  clipped <- clip_sessions_to_windows(sessions, diary)
+  message(sprintf(
+    "  %d session x response overlaps with clipped_minutes > 0",
+    nrow(clipped)
+  ))
+  message(sprintf(
+    "  %d diary responses have at least one overlapping session\n",
+    nrow(distinct(clipped, pid, day))
+  ))
+
+  message("Clipping sessions to 24-hour control windows (played24hr check)...")
+  diary24 <- diary |>
+    select(pid, day, win_start = win24_start, win_end = win24_end)
+  clipped24 <- clip_sessions_to_windows(sessions, diary24)
+  message(sprintf(
+    "  %d session x response overlaps in the control windows\n", nrow(clipped24)
+  ))
+
+  stopifnot(
+    "negative overlap minutes" = all(clipped$overlap_minutes >= -EPS_MINUTES),
+    "negative clipped minutes" = all(clipped$clipped_minutes >= -EPS_MINUTES),
+    "clipped exceeds window length" =
+      all(clipped$clipped_minutes <= WINDOW_HOURS * 60 + EPS_MINUTES)
+  )
+
+  # total_hours_today_xfl leaves out the date-only Xbox sessions (sensitivity refit).
+  message("Aggregating total playtime per response...")
+  totals_today <- aggregate_total(clipped, "total_hours_today")
+  totals_xfl   <- aggregate_total(clipped |> filter(!floored),
+                                  "total_hours_today_xfl")
+  totals_24h   <- aggregate_total(clipped24, "total_hours_24h")
+  n_floored_alloc <- clipped |> filter(floored) |> nrow()
+  message(sprintf(
+    "  floored Xbox allocations into windows: %d session x response rows\n",
+    n_floored_alloc))
+
+  diary_analysis <- diary |>
+    select(pid, day, completion, utc_offset, tz_unreliable, window_hours,
+           life_sat, affective_valence, played24hr) |>
+    left_join(totals_today, join_by(pid, day)) |>
+    left_join(totals_xfl, join_by(pid, day)) |>
+    left_join(totals_24h, join_by(pid, day)) |>
+    mutate(
+      total_hours_today = replace_na(total_hours_today, 0),
+      total_hours_today_xfl = replace_na(total_hours_today_xfl, 0),
+      total_hours_24h = replace_na(total_hours_24h, 0)
+    ) |>
+    arrange(pid, day)
+
+  # Guard: the today window (at most 24 h) lies inside the 24-hour window ending
+  # at the same time, so today playtime cannot exceed control playtime.
+  stopifnot(
+    "today exposure exceeds 24h exposure" =
+      all(diary_analysis$total_hours_today <=
+            diary_analysis$total_hours_24h + EPS_MINUTES / 60)
+  )
+  message(sprintf(
+    "  max total_hours_today: %.4f h; max total_hours_24h: %.4f h (over %d responses)\n",
+    max(diary_analysis$total_hours_today),
+    max(diary_analysis$total_hours_24h), nrow(diary_analysis)
+  ))
+
+  # Per-platform totals cannot exceed the window. The pooled total can, because
+  # play on two platforms can overlap.
+  plat_totals <- clipped |>
+    group_by(pid, day, platform) |>
+    summarise(h = sum(clipped_minutes) / 60, .groups = "drop")
+  plat_max <- plat_totals |>
+    group_by(platform) |>
+    summarise(max_h = max(h), .groups = "drop")
+  for (i in seq_len(nrow(plat_max))) {
+    message(sprintf(
+      "  max within-platform hours in a window: %-9s %.4f h",
+      plat_max$platform[i], plat_max$max_h[i]
+    ))
+  }
+  n_over24 <- sum(diary_analysis$total_hours_24h > WINDOW_HOURS + EPS_MINUTES)
+  message(sprintf("  responses with pooled 24h total > %d h: %d\n", WINDOW_HOURS, n_over24))
+
+  stopifnot(
+    "within-platform hours exceed window" =
+      all(plat_totals$h <= WINDOW_HOURS + 1e-6)
+  )
+
+  message("Loading genre lookup and aggregating per-genre hours...")
+  meta_long <- load_meta_long()
+  genre_day_long <- aggregate_genre(clipped, meta_long)
+
+  reference_genres <- read_csv(
+    here("data/processed/genre_wave_long.csv"),
+    show_col_types = FALSE
+  ) |>
+    pull(genre) |>
+    unique() |>
+    sort()
+
+  observed_genres <- sort(unique(genre_day_long$genre))
+  message(sprintf(
+    "  %d distinct genres, %d (pid, day, genre) rows",
+    length(observed_genres), nrow(genre_day_long)
+  ))
+  message(sprintf("  genres: %s\n", paste(observed_genres, collapse = ", ")))
+
+  stopifnot(
+    "daily genres do not match genre_wave_long genres" =
+      setequal(observed_genres, reference_genres),
+    "expected 14 genres" = length(reference_genres) == 14L,
+    "genre hours exceed the window bound" =
+      all(genre_day_long$hours <= WINDOW_HOURS + 1e-6),
+    "negative genre hours" = all(genre_day_long$hours >= 0)
+  )
+
+  message("Building wide model frame...")
+  model_frame <- build_model_frame(diary_analysis, genre_day_long, reference_genres)
+  message(sprintf(
+    "  %d rows x %d columns (%d gh_ genre columns)\n",
+    nrow(model_frame), ncol(model_frame), length(reference_genres)
+  ))
+
+  stopifnot(
+    "model frame row count changed" = nrow(model_frame) == nrow(diary_analysis),
+    "model frame has NA genre hours" =
+      !any(is.na(model_frame[, grep("^gh_", names(model_frame))]))
+  )
+
+  message("Computing habitual full-day exposures...")
+  span_pre <- compute_telemetry_span(sessions)
+  habitual <- compute_habitual(sessions, diary, span_pre, meta_long,
+                               reference_genres)
+  model_frame <- model_frame |>
+    left_join(habitual$total, join_by(pid)) |>
+    left_join(habitual$genre, join_by(pid))
+  message(sprintf(
+    "  habitual_daily_hours: n pids %d | mean %.2f | median %.2f | p90 %.2f",
+    sum(!is.na(distinct(model_frame, pid, habitual_daily_hours)$habitual_daily_hours)),
+    mean(habitual$total$habitual_daily_hours),
+    median(habitual$total$habitual_daily_hours),
+    quantile(habitual$total$habitual_daily_hours, 0.9)))
+
+  # Validation: habitual hours must track the biweekly pipeline
+  reg <- read_csv(here("data/processed/total_playtime.csv"),
+                  show_col_types = FALSE) |>
+    group_by(pid) |>
+    summarise(reg_daily = mean(total_hours_per_day), .groups = "drop")
+  vv <- habitual$total |> inner_join(reg, join_by(pid))
+  r_reg <- cor(vv$habitual_daily_hours, vv$reg_daily)
+  message(sprintf(
+    "  validation: cor(habitual, registered biweekly per-pid playtime) = %.3f (n = %d)\n",
+    r_reg, nrow(vv)))
+  stopifnot("habitual measure does not track registered pipeline (r <= 0.8)" =
+              r_reg > 0.8)
+
+  message("Flagging telemetry coverage...")
+  span <- span_pre
+  coverage <- build_coverage_flags(diary, span, "covered")
+  coverage24 <- build_coverage_flags(diary24, span, "covered24") |>
+    select(pid, day, covered24)
+
+  diary_analysis <- diary_analysis |>
+    left_join(coverage, join_by(pid, day)) |>
+    left_join(coverage24, join_by(pid, day))
+  model_frame <- model_frame |>
+    left_join(coverage, join_by(pid, day)) |>
+    left_join(coverage24, join_by(pid, day))
+
+  n_cov <- sum(coverage$covered)
+  message(sprintf(
+    "  has_telemetry: %d responses (%d participants)",
+    sum(coverage$has_telemetry),
+    n_distinct(coverage$pid[coverage$has_telemetry])
+  ))
+  message(sprintf(
+    "  covered:       %d responses (%d participants)\n",
+    n_cov, n_distinct(coverage$pid[coverage$covered])
+  ))
+
+  stopifnot(
+    "coverage flags have NA" =
+      !any(is.na(diary_analysis$has_telemetry)) &&
+      !any(is.na(diary_analysis$covered)),
+    "covered without telemetry" =
+      all(!diary_analysis$covered | diary_analysis$has_telemetry),
+    "coverage join changed row count" =
+      nrow(diary_analysis) == nrow(model_frame),
+    "every response with today play must be covered" =
+      all(diary_analysis$total_hours_today == 0 | diary_analysis$covered),
+    "every response with 24h play must be covered24" =
+      all(diary_analysis$total_hours_24h == 0 | diary_analysis$covered24)
+  )
+
+  message("Building marginals report...")
+  wemwbs_df <- load_biweekly_wemwbs()
+  report <- build_marginals_report(
+    diary_analysis, genre_day_long, clipped, wemwbs_df,
+    reference_genres, ds$n_att_failed
+  )
+
+  list(
+    diary_analysis = diary_analysis,
+    genre_day_long = genre_day_long,
+    model_frame = model_frame,
+    report = report
+  )
+}
+```
+
+## Run the daily aggregation and save
+
+```{r}
+#| label: daily-run
+result <- daily_aggregate()
+
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+
+write_csv(result$diary_analysis, file.path(OUT_DIR, "diary_analysis.csv"))
+message(sprintf(
+  "Saved: data/processed/daily/diary_analysis.csv (%d rows)",
+  nrow(result$diary_analysis)
+))
+
+write_csv(result$genre_day_long, file.path(OUT_DIR, "genre_day_long.csv"))
+message(sprintf(
+  "Saved: data/processed/daily/genre_day_long.csv (%d rows)",
+  nrow(result$genre_day_long)
+))
+
+write_csv(result$model_frame, file.path(OUT_DIR, "daily_model_frame.csv"))
+message(sprintf(
+  "Saved: data/processed/daily/daily_model_frame.csv (%d rows)",
+  nrow(result$model_frame)
+))
+
+writeLines(result$report, file.path(OUT_DIR, "marginals_report.txt"))
+message(sprintf(
+  "Saved: data/processed/daily/marginals_report.txt (%d lines)\n",
+  length(result$report)
+))
+
+cat(paste(result$report, collapse = "\n"), "\n")
+```
+
+# Session information
+
+```{r}
+#| label: session-info
+sessionInfo()
+```

@@ -1,0 +1,19 @@
+{
+  "title": "Playtime–wellbeing associations are practically null and vary little across video game genres: code and materials",
+  "upload_type": "software",
+  "description": "Manuscript, supplementary materials and all code of the Stage 2 Registered Report for Study 3 of the programmatic Registered Report 'Psychological Wellbeing, Sleep, and Video Gaming: Analyses of Comprehensive Digital Traces'. The code rebuilds every analysis from the Open Play v1.3.1 release. See README.md for the steps.",
+  "creators": [
+    {"name": "Hakman, Thomas", "orcid": "0009-0009-8292-2482", "affiliation": "Oxford Internet Institute, University of Oxford"},
+    {"name": "Vuorre, Matti", "orcid": "0000-0001-5052-066X", "affiliation": "Tilburg University"},
+    {"name": "Ballou, Nick", "orcid": "0000-0003-4126-0696", "affiliation": "Imperial College London"},
+    {"name": "Földes, Tamás Andrei", "orcid": "0000-0002-0623-9149", "affiliation": "Oxford Internet Institute, University of Oxford"},
+    {"name": "Magnusson, Kristoffer", "orcid": "0000-0003-0713-0556", "affiliation": "Karolinska Institute"},
+    {"name": "Przybylski, Andrew K.", "orcid": "0000-0001-5547-2185", "affiliation": "Oxford Internet Institute, University of Oxford"}
+  ],
+  "license": "MIT",
+  "keywords": ["video games", "wellbeing", "genres", "digital trace data", "Registered Report"],
+  "related_identifiers": [
+    {"identifier": "10.5281/zenodo.24477397", "relation": "isDerivedFrom", "scheme": "doi", "resource_type": "dataset"},
+    {"identifier": "https://osf.io/mvngt/", "relation": "isSupplementTo", "scheme": "url"}
+  ]
+}
